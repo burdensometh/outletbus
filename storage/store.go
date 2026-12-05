@@ -14,9 +14,10 @@ import (
 )
 
 type Store struct {
-	mu     sync.Mutex
-	path   string
-	faults *fault.Controller
+	mu      sync.Mutex
+	path    string
+	faults  *fault.Controller
+	loadSeq uint64
 }
 
 func Open(path string, faults *fault.Controller) (*Store, error) {
@@ -65,6 +66,8 @@ func (s *Store) loadLocked() (model.Snapshot, error) {
 		return model.Snapshot{}, fmt.Errorf("unsupported schema version %d", snapshot.SchemaVersion)
 	}
 	normalize(&snapshot)
+	s.loadSeq++
+	snapshot.LoadSeq = s.loadSeq
 	return snapshot, nil
 }
 

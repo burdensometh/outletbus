@@ -180,6 +180,12 @@ type Snapshot struct {
 	Receipts      map[string]Receipt      `json:"receipts"`
 	Targets       map[string][]Target     `json:"targets"`
 	History       []HistoryEvent          `json:"history"`
+
+	// LoadSeq is stamped by the storage layer on every load and is never
+	// persisted. Derived in-memory indexes (e.g. the delivery schedule heap)
+	// use it to detect a restart or a different authoritative snapshot and
+	// rebuild from the durable state above.
+	LoadSeq uint64 `json:"-"`
 }
 
 func NewSnapshot() Snapshot {
