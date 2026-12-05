@@ -127,6 +127,9 @@ func (s *Store) Update(fn func(*model.Snapshot) error) error {
 }
 
 func normalize(s *model.Snapshot) {
+	if s.Rules.Version == 0 {
+		s.Rules = model.RuleSet{Version: 1}
+	}
 	if s.Notices == nil {
 		s.Notices = map[string]model.SourceNotice{}
 	}
@@ -135,6 +138,9 @@ func normalize(s *model.Snapshot) {
 	}
 	if s.Deliveries == nil {
 		s.Deliveries = map[string]model.Delivery{}
+	}
+	if s.Verdicts == nil {
+		s.Verdicts = map[string]model.Verdict{}
 	}
 	if s.Receipts == nil {
 		s.Receipts = map[string]model.Receipt{}

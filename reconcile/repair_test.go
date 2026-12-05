@@ -26,3 +26,24 @@ func TestOnlyExpiredLeaseIsAutomatic(t *testing.T) {
 		t.Fatalf("safe=%d", safe)
 	}
 }
+
+func TestSuppressedDeliveryWithoutVerdictIsFlagged(t *testing.T) {
+	s := model.NewSnapshot()
+	now := time.Now()
+	s.Deliveries["orphaned-suppression"] = model.Delivery{ID: "orphaned-suppression", State: model.DeliverySuppressed}
+	s.Deliveries["adjudicated"] = model.Delivery{ID: "adjudicated", State: model.DeliverySuppressed}
+	s.Verdicts["v1"] = model.Verdict{ID: "v1", DeliveryID: "adjudicated", Suppressed: true}
+	issues := reconcile.Audit(s, now)
+	found := false
+	for _, issue := range issues {
+		if issue.Code == "suppression-without-verdict" && issue.DeliveryID == "orphaned-suppression" {
+			found = true
+		}
+		if issue.DeliveryID == "adjudicated" {
+			t.Fatalf("adjudicated suppression must not be flagged: %#v", issue)
+		}
+	}
+	if !found {
+		t.Fatalf("issues=%#v", issues)
+	}
+}

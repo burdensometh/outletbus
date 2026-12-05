@@ -6,7 +6,9 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"time"
 
+	"outletbus/adjudicator"
 	"outletbus/aggregate"
 	"outletbus/channel"
 	"outletbus/clock"
@@ -16,32 +18,80 @@ import (
 	"outletbus/receipt"
 	"outletbus/reconcile"
 	"outletbus/retract"
-	"outletbus/route"
 	"outletbus/storage"
 )
 
 type Service struct {
-	store      *storage.Store
-	aggregates *aggregate.Engine
-	router     *route.Router
-	queue      *delivery.Queue
-	ledger     *receipt.Ledger
-	channels   *channel.Registry
-	clock      clock.Clock
+	store       *storage.Store
+	aggregates  *aggregate.Engine
+	adjudicator *adjudicator.Adjudicator
+	queue       *delivery.Queue
+	ledger      *receipt.Ledger
+	channels    *channel.Registry
+	clock       clock.Clock
 }
 
 func New(store *storage.Store, channels *channel.Registry, c clock.Clock) *Service {
 	if c == nil {
 		c = clock.Real{}
 	}
-	return &Service{store: store, aggregates: aggregate.New(aggregate.Policy{DefaultLocale: "en", MaxNotices: 100}), router: route.New(), queue: delivery.New(), ledger: receipt.New(), channels: channels, clock: c}
+	return &Service{store: store, aggregates: aggregate.New(aggregate.Policy{DefaultLocale: "en", MaxNotices: 100}), adjudicator: adjudicator.New(), queue: delivery.New(), ledger: receipt.New(), channels: channels, clock: c}
 }
 
 func (s *Service) ConfigureTargets(audience string, targets []model.Target) error {
 	return s.store.Update(func(snapshot *model.Snapshot) error {
+		seen := map[string]bool{}
+		for _, target := range targets {
+			if target.ID == "" || target.Address == "" {
+				return fmt.Errorf("target id and address are required")
+			}
+			if seen[target.ID] {
+				return fmt.Errorf("duplicate target %s", target.ID)
+			}
+			seen[target.ID] = true
+		}
 		snapshot.Targets[audience] = append([]model.Target(nil), targets...)
 		return nil
 	})
+}
+
+// UpdateRules 用新规则集替换当前规则，并单调递增规则版本。新版本只影响此后
+// 产生的裁决；已持久化的历史裁决保留各自命中时的规则版本与原因，不被改写。
+func (s *Service) UpdateRules(rules model.RuleSet) (model.RuleSet, error) {
+	now := s.clock.Now()
+	var result model.RuleSet
+	err := s.store.Update(func(snapshot *model.Snapshot) error {
+		if len(rules.Silences) > 0 {
+			seen := map[string]bool{}
+			for _, silence := range rules.Silences {
+				if silence.ID == "" || silence.AggregatePrefix == "" {
+					return fmt.Errorf("silence requires id and aggregate_prefix")
+				}
+				if seen[silence.ID] {
+					return fmt.Errorf("duplicate silence id %s", silence.ID)
+				}
+				seen[silence.ID] = true
+				if !silence.Until.After(now) {
+					return fmt.Errorf("silence %s must expire in the future", silence.ID)
+				}
+			}
+		}
+		rules.Version = snapshot.Rules.Version + 1
+		rules.UpdatedAt = now
+		snapshot.Rules = rules
+		history.Append(snapshot, model.HistoryEvent{Kind: "rules-updated", At: now, Attributes: map[string]string{"version": fmt.Sprint(rules.Version), "silences": fmt.Sprint(len(rules.Silences)), "blocked_kinds": fmt.Sprint(len(rules.BlockedKinds)), "severity_minimum": fmt.Sprint(rules.Severity.Minimum)}})
+		result = rules
+		return nil
+	})
+	return result, err
+}
+
+func (s *Service) CurrentRules() (model.RuleSet, error) {
+	snapshot, err := s.store.Load()
+	if err != nil {
+		return model.RuleSet{}, err
+	}
+	return snapshot.Rules, nil
 }
 
 func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
@@ -56,27 +106,36 @@ func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
 		if err != nil {
 			return err
 		}
-		decisions, err := s.router.Resolve(notice, snapshot.Targets[notice.Audience])
-		if err != nil {
-			return err
-		}
+		targets := snapshot.Targets[notice.Audience]
 		snapshot.Notices[notice.ID] = notice
 		snapshot.Aggregates[next.Key] = next
-		for _, decision := range decisions {
-			id := deliveryID(next.Key, next.Version, decision.Target.ID, "send")
-			content, locale, renderErr := s.aggregates.Render(next, decision.Target.Locale)
+		for _, target := range targets {
+			id := deliveryID(next.Key, next.Version, target.ID, "send")
+			content, locale, renderErr := s.aggregates.Render(next, target.Locale)
 			if renderErr != nil {
 				return renderErr
 			}
 			payload := model.Payload{AggregateKey: next.Key, Version: next.Version, Locale: locale, Subject: content.Subject, Body: content.Body, Media: clone(next.Media)}
 			payload.Digest = payloadDigest(payload)
-			state := model.DeliveryQueued
-			if decision.Suppressed || next.Suppressed {
-				state = model.DeliverySuppressed
+
+			verdict := s.adjudicator.Adjudicate(snapshot.Rules, notice, target, id, now)
+			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, Target: target, Payload: payload, CreatedAt: now, UpdatedAt: now}
+			if verdict.Suppressed {
+				d.State = model.DeliverySuppressed
+				d.LastError = joinReasons(verdict.Reasons())
+			} else {
+				d.State = model.DeliveryQueued
 			}
-			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, Target: decision.Target, Payload: payload, State: state, CreatedAt: now, UpdatedAt: now, LastError: decision.Reason}
 			if _, err = s.queue.Enqueue(snapshot, d); err != nil {
 				return err
+			}
+			snapshot.Verdicts[verdict.ID] = verdict
+			if verdict.Suppressed {
+				attrs := map[string]string{"version": fmt.Sprint(verdict.RuleVersion), "hard": fmt.Sprint(verdict.HardBlocked), "causes": joinReasons(verdict.Reasons())}
+				if !verdict.ReevaluateAt.IsZero() {
+					attrs["reevaluate_at"] = verdict.ReevaluateAt.UTC().Format(time.RFC3339)
+				}
+				history.Append(snapshot, model.HistoryEvent{Kind: "suppression-adjudicated", AggregateKey: next.Key, DeliveryID: id, At: now, Attributes: attrs})
 			}
 		}
 		history.Append(snapshot, model.HistoryEvent{Kind: "notice-published", NoticeID: notice.ID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"version": fmt.Sprint(next.Version)}})
@@ -118,6 +177,23 @@ func (s *Service) Retract(noticeID, reason string) (model.Aggregate, error) {
 	return result, err
 }
 
+// ReapSilences 主动执行一次静默到期扫描，返回放行与继续抑制的 delivery。
+// 它与 Dispatch 内部的扫描调用同一个纯函数，因此手动触发、调度触发和重启后
+// 触发对同一快照状态产生完全一致的结果。
+func (s *Service) ReapSilences() (adjudicator.ReapResult, error) {
+	now := s.clock.Now()
+	res := adjudicator.ReapResult{}
+	err := s.store.Update(func(snapshot *model.Snapshot) error {
+		res = s.adjudicator.Reap(snapshot, now)
+		for _, id := range res.Released {
+			d := snapshot.Deliveries[id]
+			history.Append(snapshot, model.HistoryEvent{Kind: "suppression-released", AggregateKey: d.AggregateKey, DeliveryID: id, At: now, Attributes: map[string]string{"reason": "silence-elapsed", "rule_version": fmt.Sprint(verdictOf(snapshot, id).RuleVersion)}})
+		}
+		return nil
+	})
+	return res, err
+}
+
 func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 	if limit <= 0 {
 		limit = 16
@@ -125,6 +201,13 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 	now := s.clock.Now()
 	claimed := []model.Delivery{}
 	if err := s.store.Update(func(snapshot *model.Snapshot) error {
+		// 到期扫描在同一原子事务内先于租约领取：到期且无硬禁止的 suppressed
+		// delivery 在本次 dispatch 即可被领取，重启后重跑顺序不变。
+		reaped := s.adjudicator.Reap(snapshot, now)
+		for _, id := range reaped.Released {
+			d := snapshot.Deliveries[id]
+			history.Append(snapshot, model.HistoryEvent{Kind: "suppression-released", AggregateKey: d.AggregateKey, DeliveryID: id, At: now, Attributes: map[string]string{"reason": "silence-elapsed", "rule_version": fmt.Sprint(verdictOf(snapshot, id).RuleVersion)}})
+		}
 		s.queue.Reconcile(snapshot, now)
 		claimed = s.queue.Claim(snapshot, limit, now)
 		return nil
@@ -198,6 +281,48 @@ func (s *Service) Timeline(key string) ([]model.HistoryEvent, error) {
 		return nil, err
 	}
 	return history.ForAggregate(snapshot, key), nil
+}
+
+// ExplainSuppression 解释单条 delivery 为何未送、后来为何放行。
+func (s *Service) ExplainSuppression(deliveryID string) (adjudicator.SuppressionExplanation, error) {
+	snapshot, err := s.store.Load()
+	if err != nil {
+		return adjudicator.SuppressionExplanation{}, err
+	}
+	explanation, ok := adjudicator.Explain(snapshot, deliveryID)
+	if !ok {
+		return adjudicator.SuppressionExplanation{}, fmt.Errorf("unknown suppression verdict for delivery %s", deliveryID)
+	}
+	return explanation, nil
+}
+
+// ExplainAggregateSuppression 列出某聚合下所有抑制裁决的解释。
+func (s *Service) ExplainAggregateSuppression(aggregateKey string) ([]adjudicator.SuppressionExplanation, error) {
+	snapshot, err := s.store.Load()
+	if err != nil {
+		return nil, err
+	}
+	return adjudicator.ExplainAggregate(snapshot, aggregateKey), nil
+}
+
+func verdictOf(snapshot *model.Snapshot, deliveryID string) model.Verdict {
+	for _, v := range snapshot.Verdicts {
+		if v.DeliveryID == deliveryID {
+			return v
+		}
+	}
+	return model.Verdict{}
+}
+
+func joinReasons(reasons []string) string {
+	joined := ""
+	for i, r := range reasons {
+		if i > 0 {
+			joined += ";"
+		}
+		joined += r
+	}
+	return joined
 }
 
 func deliveryID(key string, version int64, target, verb string) string {
