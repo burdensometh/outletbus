@@ -2,7 +2,9 @@ package service_test
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"sort"
 	"testing"
 	"time"
 
@@ -155,5 +157,257 @@ func TestLocaleFallbackAndSuppression(t *testing.T) {
 		if d.Payload.Locale != "en" {
 			t.Fatalf("fallback locale=%s", d.Payload.Locale)
 		}
+	}
+}
+
+func dependent(id, key string, deps ...string) model.SourceNotice {
+	n := notice()
+	n.ID = id
+	n.AggregateKey = key
+	n.DependsOn = deps
+	return n
+}
+
+func TestDependencyWaitsForSameTargetConfirmation(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := f.svc.Snapshot()
+	for _, id := range []string{"send-incident/43-v1-mail-a", "send-incident/43-v1-hook-a"} {
+		if snap.Deliveries[id].State != model.DeliveryWaiting {
+			t.Fatalf("dependent %s should wait, got %s", id, snap.Deliveries[id].State)
+		}
+	}
+	if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 2 {
+		t.Fatalf("prerequisite dispatch n=%d err=%v", n, err)
+	}
+	snap, _ = f.svc.Snapshot()
+	if snap.Deliveries["send-incident/43-v1-mail-a"].State != model.DeliveryQueued {
+		t.Fatalf("confirmed dependent not released: %s", snap.Deliveries["send-incident/43-v1-mail-a"].State)
+	}
+	if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 2 {
+		t.Fatalf("dependent dispatch n=%d err=%v", n, err)
+	}
+	snap, _ = f.svc.Snapshot()
+	if snap.Deliveries["send-incident/43-v1-hook-a"].State != model.DeliveryDelivered {
+		t.Fatal("dependent was not delivered after confirmation")
+	}
+}
+
+func TestDependencyNotUnlockedByOtherTargetReceipt(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	f.sink.Fail("hook-a", 1)
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Dispatch(context.Background(), 8); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := f.svc.Snapshot()
+	if snap.Deliveries["send-incident/43-v1-mail-a"].State != model.DeliveryQueued {
+		t.Fatalf("same-target confirmation did not release: %s", snap.Deliveries["send-incident/43-v1-mail-a"].State)
+	}
+	d := snap.Deliveries["send-incident/43-v1-hook-a"]
+	if d.State != model.DeliveryWaiting {
+		t.Fatalf("mail-a receipt unlocked hook-a delivery: %s", d.State)
+	}
+	if len(d.WaitsFor) != 1 || d.WaitsFor[0].NoticeID != "n-1" || d.WaitsFor[0].AggregateKey != "incident/42" {
+		t.Fatalf("waiting causality not preserved: %#v", d.WaitsFor)
+	}
+}
+
+func TestDependencyBlockedWhenPrerequisiteRetracted(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Retract("n-1", "withdrawn"); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := f.svc.Snapshot()
+	for _, id := range []string{"send-incident/43-v1-mail-a", "send-incident/43-v1-hook-a"} {
+		d := snap.Deliveries[id]
+		if d.State != model.DeliveryBlocked || d.BlockedCause != "dependency-retracted:n-1" {
+			t.Fatalf("dependent %s not blocked with cause: %s %q", id, d.State, d.BlockedCause)
+		}
+	}
+	if snap.Deliveries["send-incident/42-v1-mail-a"].State != model.DeliveryCancelled {
+		t.Fatal("prerequisite own pending delivery not cancelled")
+	}
+	found := false
+	for _, e := range snap.History {
+		if e.Kind == "delivery-blocked" && e.DeliveryID == "send-incident/43-v1-mail-a" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("blocked verdict missing from history")
+	}
+}
+
+func TestDependencyBlockedWhenPrerequisiteDead(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	f.sink.Fail("hook-a", 4)
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	for _, wait := range []time.Duration{0, 2 * time.Second, 3 * time.Second, 5 * time.Second} {
+		f.manual.Advance(wait)
+		if _, err := f.svc.Dispatch(context.Background(), 8); err != nil {
+			t.Fatal(err)
+		}
+	}
+	snap, _ := f.svc.Snapshot()
+	if snap.Deliveries["send-incident/42-v1-hook-a"].State != model.DeliveryDead {
+		t.Fatalf("prerequisite not dead: %s", snap.Deliveries["send-incident/42-v1-hook-a"].State)
+	}
+	d := snap.Deliveries["send-incident/43-v1-hook-a"]
+	if d.State != model.DeliveryBlocked || d.BlockedCause != "dependency-dead:n-1" {
+		t.Fatalf("dependent not blocked on dead prerequisite: %s %q", d.State, d.BlockedCause)
+	}
+	if snap.Deliveries["send-incident/43-v1-mail-a"].State != model.DeliveryDelivered {
+		t.Fatal("independent target did not continue while hook-a was blocked")
+	}
+}
+
+func TestCyclicDependencyRejectedBeforeEnqueue(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	loop := notice()
+	loop.Revision = 2
+	loop.DependsOn = []string{"n-2"}
+	if _, err := f.svc.Publish(loop); err == nil {
+		t.Fatal("cyclic dependency accepted")
+	}
+	if _, err := f.svc.Publish(dependent("n-3", "incident/44", "n-3")); err == nil {
+		t.Fatal("self dependency accepted")
+	}
+	if _, err := f.svc.Publish(dependent("n-4", "incident/45", "missing")); err == nil {
+		t.Fatal("unknown prerequisite accepted")
+	}
+	snap, _ := f.svc.Snapshot()
+	if _, ok := snap.Deliveries["send-incident/42-v2-mail-a"]; ok {
+		t.Fatal("rejected notice enqueued deliveries")
+	}
+	if snap.Aggregates["incident/42"].Version != 1 || snap.Notices["n-1"].Revision != 1 {
+		t.Fatal("rejected notice mutated aggregate state")
+	}
+}
+
+func TestRestartPreservesDependencyWaiting(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/43", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	store2, err := storage.Open(f.db, fault.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	channels := channel.NewRegistry()
+	channels.Register(model.ChannelEmail, f.sink)
+	svc2 := service.New(store2, channels, f.manual)
+	snap, _ := svc2.Snapshot()
+	d := snap.Deliveries["send-incident/43-v1-mail-a"]
+	if d.State != model.DeliveryWaiting || len(d.WaitsFor) != 1 {
+		t.Fatalf("restart lost waiting causality: %s %#v", d.State, d.WaitsFor)
+	}
+	if n, err := svc2.Dispatch(context.Background(), 8); err != nil || n != 1 {
+		t.Fatalf("restart dispatch n=%d err=%v", n, err)
+	}
+	if n, err := svc2.Dispatch(context.Background(), 8); err != nil || n != 1 {
+		t.Fatalf("dependent dispatch n=%d err=%v", n, err)
+	}
+	snap, _ = svc2.Snapshot()
+	if snap.Deliveries["send-incident/43-v1-mail-a"].State != model.DeliveryDelivered {
+		t.Fatal("dependent not delivered after restart")
+	}
+	count := 0
+	for _, r := range snap.Receipts {
+		if r.State == model.DeliveryDelivered {
+			count++
+		}
+	}
+	if count != 2 {
+		t.Fatalf("want two receipts, got %d", count)
+	}
+}
+
+func TestTopicChainDeliversInOrder(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()[:1]); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-2", "incident/42", "n-1")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.svc.Publish(dependent("n-3", "incident/42", "n-2")); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := f.svc.Snapshot()
+	if snap.Deliveries["send-incident/42-v2-mail-a"].State != model.DeliveryWaiting || snap.Deliveries["send-incident/42-v3-mail-a"].State != model.DeliveryWaiting {
+		t.Fatal("chain links should wait for their predecessors")
+	}
+	for version := int64(1); version <= 3; version++ {
+		if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 1 {
+			t.Fatalf("dispatch for v%d n=%d err=%v", version, n, err)
+		}
+		snap, _ = f.svc.Snapshot()
+		id := fmt.Sprintf("send-incident/42-v%d-mail-a", version)
+		if snap.Deliveries[id].State != model.DeliveryDelivered {
+			t.Fatalf("delivery %s state=%s", id, snap.Deliveries[id].State)
+		}
+	}
+	snap, _ = f.svc.Snapshot()
+	versions := []int64{}
+	for _, r := range snap.Receipts {
+		if r.State == model.DeliveryDelivered {
+			versions = append(versions, r.AggregateVersion)
+		}
+	}
+	sort.Slice(versions, func(i, j int) bool { return versions[i] < versions[j] })
+	if len(versions) != 3 || versions[0] != 1 || versions[1] != 2 || versions[2] != 3 {
+		t.Fatalf("topic deliveries out of order: %v", versions)
 	}
 }

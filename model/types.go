@@ -20,11 +20,13 @@ type DeliveryState string
 
 const (
 	DeliveryQueued     DeliveryState = "queued"
+	DeliveryWaiting    DeliveryState = "waiting"
 	DeliveryLeased     DeliveryState = "leased"
 	DeliveryDelivered  DeliveryState = "delivered"
 	DeliveryRetry      DeliveryState = "retry"
 	DeliverySuppressed DeliveryState = "suppressed"
 	DeliveryCancelled  DeliveryState = "cancelled"
+	DeliveryBlocked    DeliveryState = "blocked"
 	DeliveryRetracting DeliveryState = "retracting"
 	DeliveryRetracted  DeliveryState = "retracted"
 	DeliveryDead       DeliveryState = "dead"
@@ -72,6 +74,7 @@ type SourceNotice struct {
 	Locales        map[string]Content `json:"locales"`
 	Media          map[string]string  `json:"media,omitempty"`
 	RequestedKinds []ChannelKind      `json:"requested_kinds,omitempty"`
+	DependsOn      []string           `json:"depends_on,omitempty"`
 	OccurredAt     time.Time          `json:"occurred_at"`
 	State          NoticeState        `json:"state"`
 	RetractReason  string             `json:"retract_reason,omitempty"`
@@ -128,21 +131,31 @@ type Payload struct {
 	Digest       string            `json:"digest"`
 }
 
+// DependencyEdge pins one prerequisite of a delivery: a delivered receipt for
+// AggregateKey at version >= Version addressed to the same target confirms it.
+type DependencyEdge struct {
+	NoticeID     string `json:"notice_id"`
+	AggregateKey string `json:"aggregate_key"`
+	Version      int64  `json:"version"`
+}
+
 type Delivery struct {
-	ID               string        `json:"id"`
-	AggregateKey     string        `json:"aggregate_key"`
-	AggregateVersion int64         `json:"aggregate_version"`
-	Target           Target        `json:"target"`
-	Payload          Payload       `json:"payload"`
-	State            DeliveryState `json:"state"`
-	Attempt          int           `json:"attempt"`
-	NextAttemptAt    time.Time     `json:"next_attempt_at"`
-	LeaseToken       string        `json:"lease_token,omitempty"`
-	LeaseUntil       time.Time     `json:"lease_until,omitempty"`
-	Supersedes       string        `json:"supersedes,omitempty"`
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
-	LastError        string        `json:"last_error,omitempty"`
+	ID               string           `json:"id"`
+	AggregateKey     string           `json:"aggregate_key"`
+	AggregateVersion int64            `json:"aggregate_version"`
+	Target           Target           `json:"target"`
+	Payload          Payload          `json:"payload"`
+	State            DeliveryState    `json:"state"`
+	Attempt          int              `json:"attempt"`
+	NextAttemptAt    time.Time        `json:"next_attempt_at"`
+	LeaseToken       string           `json:"lease_token,omitempty"`
+	LeaseUntil       time.Time        `json:"lease_until,omitempty"`
+	Supersedes       string           `json:"supersedes,omitempty"`
+	WaitsFor         []DependencyEdge `json:"waits_for,omitempty"`
+	BlockedCause     string           `json:"blocked_cause,omitempty"`
+	CreatedAt        time.Time        `json:"created_at"`
+	UpdatedAt        time.Time        `json:"updated_at"`
+	LastError        string           `json:"last_error,omitempty"`
 }
 
 type Receipt struct {

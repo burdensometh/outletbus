@@ -30,7 +30,7 @@ func Build(snapshot model.Snapshot, aggregate model.Aggregate, reason string, no
 			continue
 		}
 		switch d.State {
-		case model.DeliveryQueued, model.DeliveryRetry, model.DeliveryLeased:
+		case model.DeliveryQueued, model.DeliveryRetry, model.DeliveryLeased, model.DeliveryWaiting:
 			plan.Cancel = append(plan.Cancel, id)
 		}
 	}

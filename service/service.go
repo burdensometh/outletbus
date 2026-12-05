@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"time"
 
 	"outletbus/aggregate"
 	"outletbus/channel"
 	"outletbus/clock"
 	"outletbus/delivery"
+	"outletbus/depend"
 	"outletbus/history"
 	"outletbus/model"
 	"outletbus/receipt"
@@ -51,6 +53,10 @@ func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
 		if old, ok := snapshot.Notices[notice.ID]; ok && old.Revision >= notice.Revision {
 			return fmt.Errorf("stale notice revision")
 		}
+		edges, err := depend.Resolve(*snapshot, notice)
+		if err != nil {
+			return err
+		}
 		current := snapshot.Aggregates[notice.AggregateKey]
 		next, err := s.aggregates.Merge(current, notice, now)
 		if err != nil {
@@ -73,13 +79,16 @@ func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
 			state := model.DeliveryQueued
 			if decision.Suppressed || next.Suppressed {
 				state = model.DeliverySuppressed
+			} else if len(edges) > 0 {
+				state = model.DeliveryWaiting
 			}
-			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, Target: decision.Target, Payload: payload, State: state, CreatedAt: now, UpdatedAt: now, LastError: decision.Reason}
+			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, Target: decision.Target, Payload: payload, State: state, WaitsFor: edges, CreatedAt: now, UpdatedAt: now, LastError: decision.Reason}
 			if _, err = s.queue.Enqueue(snapshot, d); err != nil {
 				return err
 			}
 		}
 		history.Append(snapshot, model.HistoryEvent{Kind: "notice-published", NoticeID: notice.ID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"version": fmt.Sprint(next.Version)}})
+		s.applyTransitions(snapshot, now)
 		result = next
 		return nil
 	})
@@ -111,6 +120,7 @@ func (s *Service) Retract(noticeID, reason string) (model.Aggregate, error) {
 				return err
 			}
 		}
+		s.applyTransitions(snapshot, now)
 		history.Append(snapshot, model.HistoryEvent{Kind: "notice-retracted", NoticeID: noticeID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"reason": reason, "cancelled": fmt.Sprint(len(plan.Cancel)), "retractions": fmt.Sprint(len(plan.Retract))}})
 		result = next
 		return nil
@@ -126,6 +136,7 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 	claimed := []model.Delivery{}
 	if err := s.store.Update(func(snapshot *model.Snapshot) error {
 		s.queue.Reconcile(snapshot, now)
+		s.applyTransitions(snapshot, now)
 		claimed = s.queue.Claim(snapshot, limit, now)
 		return nil
 	}); err != nil {
@@ -164,7 +175,9 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 			if err != nil {
 				return err
 			}
-			history.Append(snapshot, model.HistoryEvent{Kind: string(state), AggregateKey: d.AggregateKey, DeliveryID: d.ID, ReceiptID: r.ID, At: s.clock.Now()})
+			now := s.clock.Now()
+			history.Append(snapshot, model.HistoryEvent{Kind: string(state), AggregateKey: d.AggregateKey, DeliveryID: d.ID, ReceiptID: r.ID, At: now})
+			s.applyTransitions(snapshot, now)
 			return nil
 		})
 		if err != nil {
@@ -177,12 +190,29 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 
 func (s *Service) fail(claim model.Delivery, cause error) {
 	_ = s.store.Update(func(snapshot *model.Snapshot) error {
-		d, err := s.queue.Fail(snapshot, claim.ID, claim.LeaseToken, cause.Error(), s.clock.Now())
+		now := s.clock.Now()
+		d, err := s.queue.Fail(snapshot, claim.ID, claim.LeaseToken, cause.Error(), now)
 		if err == nil {
-			history.Append(snapshot, model.HistoryEvent{Kind: "delivery-failed", AggregateKey: d.AggregateKey, DeliveryID: d.ID, At: s.clock.Now(), Attributes: map[string]string{"error": cause.Error(), "state": string(d.State)}})
+			history.Append(snapshot, model.HistoryEvent{Kind: "delivery-failed", AggregateKey: d.AggregateKey, DeliveryID: d.ID, At: now, Attributes: map[string]string{"error": cause.Error(), "state": string(d.State)}})
+			s.applyTransitions(snapshot, now)
 		}
 		return err
 	})
+}
+
+// applyTransitions records dependency-driven queue transitions as history so
+// the waiting causality of every delivery stays auditable after restarts.
+func (s *Service) applyTransitions(snapshot *model.Snapshot, now time.Time) {
+	for _, tr := range depend.Reevaluate(snapshot, now) {
+		d := snapshot.Deliveries[tr.DeliveryID]
+		kind := "delivery-unblocked"
+		attrs := map[string]string{"from": string(tr.From)}
+		if tr.To == model.DeliveryBlocked {
+			kind = "delivery-blocked"
+			attrs["cause"] = tr.Cause
+		}
+		history.Append(snapshot, model.HistoryEvent{Kind: kind, AggregateKey: d.AggregateKey, DeliveryID: tr.DeliveryID, At: now, Attributes: attrs})
+	}
 }
 func (s *Service) Snapshot() (model.Snapshot, error) { return s.store.Load() }
 func (s *Service) Audit() ([]reconcile.Issue, error) {
