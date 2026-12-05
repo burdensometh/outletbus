@@ -83,6 +83,62 @@ func (e *Engine) Retract(current model.Aggregate, noticeID, reason string, now t
 	return current, nil
 }
 
+// Recompose rebuilds the merged payload of an aggregate after one source
+// notice was withdrawn. Only the latest revision of each still-active source
+// contributes; active sources must be supplied in acceptance order
+// (oldest latest-revision first) so overlapping locale/media keys resolve
+// with the same last-writer-wins rule as incremental Merge.
+//
+// Bookkeeping carried on current (membership and per-source revisions) is
+// preserved, the aggregate version is bumped by one, and the merged
+// Locales/Media maps are rebuilt from scratch: keys owned solely by the
+// withdrawn source disappear, while keys it had overwritten revert to the
+// value decided by the remaining sources' latest revisions. When no active
+// source contributes renderable content the aggregate becomes fully
+// retracted and the withdrawal cause is recorded.
+func (e *Engine) Recompose(current model.Aggregate, active []model.SourceNotice, reason string, now time.Time) (model.Aggregate, error) {
+	if current.Key == "" {
+		return current, fmt.Errorf("aggregate has no key")
+	}
+	next := current
+	next.Version = current.Version + 1
+	next.Locales = map[string]model.Content{}
+	next.Media = map[string]string{}
+	if next.LatestRevision == nil {
+		next.LatestRevision = map[string]int64{}
+	}
+	for _, notice := range active {
+		if notice.AggregateKey != current.Key {
+			return current, fmt.Errorf("aggregate key mismatch")
+		}
+		if err := notice.Validate(); err != nil {
+			return current, err
+		}
+		next.LatestRevision[notice.ID] = notice.Revision
+		for locale, content := range notice.Locales {
+			next.Locales[locale] = cloneContent(content)
+		}
+		for kind, ref := range notice.Media {
+			next.Media[kind] = ref
+		}
+		next.Suppressed = e.policy.SuppressedPriorities[notice.Priority]
+		if next.Suppressed {
+			next.SuppressionCause = fmt.Sprintf("priority:%d", notice.Priority)
+		} else {
+			next.SuppressionCause = ""
+		}
+	}
+	next.UpdatedAt = now.UTC()
+	if len(next.Locales) == 0 {
+		next.Retracted = true
+		next.Suppressed = true
+		next.SuppressionCause = "retracted:" + reason
+	} else {
+		next.Retracted = false
+	}
+	return next, nil
+}
+
 func (e *Engine) Render(a model.Aggregate, locale string) (model.Content, string, error) {
 	if a.Retracted {
 		return model.Content{}, "", fmt.Errorf("aggregate is retracted")

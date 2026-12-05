@@ -2,10 +2,9 @@ package service
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"sort"
+	"strconv"
 
 	"outletbus/aggregate"
 	"outletbus/channel"
@@ -69,7 +68,7 @@ func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
 				return renderErr
 			}
 			payload := model.Payload{AggregateKey: next.Key, Version: next.Version, Locale: locale, Subject: content.Subject, Body: content.Body, Media: clone(next.Media)}
-			payload.Digest = payloadDigest(payload)
+			payload.Digest = payload.ComputeDigest()
 			state := model.DeliveryQueued
 			if decision.Suppressed || next.Suppressed {
 				state = model.DeliverySuppressed
@@ -94,24 +93,115 @@ func (s *Service) Retract(noticeID, reason string) (model.Aggregate, error) {
 		if !ok {
 			return fmt.Errorf("unknown notice")
 		}
-		next, err := s.aggregates.Retract(snapshot.Aggregates[notice.AggregateKey], noticeID, reason, now)
-		if err != nil {
-			return err
+		key := notice.AggregateKey
+		current := snapshot.Aggregates[key]
+
+		// A repeated withdrawal (e.g. the client retries after the commit was
+		// durable but the response was lost) is idempotent: the recomputed
+		// aggregate and its plan are already persisted.
+		if notice.State == model.NoticeRetracted {
+			result = current
+			return nil
 		}
+
+		// Mark the source withdrawn before recomposition so its latest
+		// revision no longer contributes locales or media.
 		notice.State = model.NoticeRetracted
 		notice.RetractReason = reason
 		snapshot.Notices[noticeID] = notice
-		snapshot.Aggregates[next.Key] = next
-		plan := retract.Build(*snapshot, next, reason, now)
-		for _, id := range plan.Cancel {
-			_, _ = s.queue.Cancel(snapshot, id, now)
-		}
-		for _, d := range plan.Retract {
-			if _, err = s.queue.Enqueue(snapshot, d); err != nil {
-				return err
+
+		active := make([]model.SourceNotice, 0)
+		retractedIDs := make([]string, 0)
+		for id, candidate := range snapshot.Notices {
+			if candidate.AggregateKey != key {
+				continue
+			}
+			if candidate.State == model.NoticeRetracted {
+				retractedIDs = append(retractedIDs, id)
+			} else {
+				active = append(active, candidate)
 			}
 		}
-		history.Append(snapshot, model.HistoryEvent{Kind: "notice-retracted", NoticeID: noticeID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"reason": reason, "cancelled": fmt.Sprint(len(plan.Cancel)), "retractions": fmt.Sprint(len(plan.Retract))}})
+		sort.Strings(retractedIDs)
+		// Fold remaining sources in the order their latest revision was
+		// accepted, which is the deterministic last-writer-wins order used
+		// by incremental Publish merges and stays identical after restart.
+		lastPublishSequence := map[string]int64{}
+		for _, event := range snapshot.History {
+			if event.Kind != "notice-published" || event.AggregateKey != key || event.NoticeID == "" {
+				continue
+			}
+			if event.Sequence > lastPublishSequence[event.NoticeID] {
+				lastPublishSequence[event.NoticeID] = event.Sequence
+			}
+		}
+		sort.SliceStable(active, func(i, j int) bool {
+			si, sj := lastPublishSequence[active[i].ID], lastPublishSequence[active[j].ID]
+			if si != sj {
+				return si < sj
+			}
+			return active[i].ID < active[j].ID
+		})
+
+		next, err := s.aggregates.Recompose(current, active, reason, now)
+		if err != nil {
+			return err
+		}
+		next.RetractedNoticeIDs = retractedIDs
+		snapshot.Aggregates[key] = next
+
+		plan, err := retract.BuildSource(*snapshot, next, now, func(a model.Aggregate, target model.Target) (model.Payload, error) {
+			content, locale, renderErr := s.aggregates.Render(a, target.Locale)
+			if renderErr != nil {
+				return model.Payload{}, renderErr
+			}
+			payload := model.Payload{
+				AggregateKey: a.Key,
+				Version:      a.Version,
+				Locale:       locale,
+				Subject:      content.Subject,
+				Body:         content.Body,
+				Media:        clone(a.Media),
+			}
+			payload.Digest = payload.ComputeDigest()
+			return payload, nil
+		})
+		if err != nil {
+			return err
+		}
+
+		// Cancel stale revisions first; the correction/withdrawal deliveries
+		// below are fresh versioned IDs and are never in Plan.Cancel.
+		for _, id := range plan.Cancel {
+			if _, cancelErr := s.queue.Cancel(snapshot, id, now); cancelErr != nil {
+				return cancelErr
+			}
+		}
+		for _, d := range plan.Correct {
+			if _, enqueueErr := s.queue.Enqueue(snapshot, d); enqueueErr != nil {
+				return enqueueErr
+			}
+		}
+		for _, d := range plan.Retract {
+			if _, enqueueErr := s.queue.Enqueue(snapshot, d); enqueueErr != nil {
+				return enqueueErr
+			}
+		}
+
+		history.Append(snapshot, model.HistoryEvent{
+			Kind:         "notice-retracted",
+			NoticeID:     noticeID,
+			AggregateKey: key,
+			At:           now,
+			Attributes: map[string]string{
+				"reason":      reason,
+				"mode":        string(plan.Mode),
+				"cancelled":   strconv.Itoa(len(plan.Cancel)),
+				"corrections": strconv.Itoa(len(plan.Correct)),
+				"retractions": strconv.Itoa(len(plan.Retract)),
+				"remaining":   strconv.Itoa(len(active)),
+			},
+		})
 		result = next
 		return nil
 	})
@@ -203,26 +293,7 @@ func (s *Service) Timeline(key string) ([]model.HistoryEvent, error) {
 func deliveryID(key string, version int64, target, verb string) string {
 	return fmt.Sprintf("%s-%s-v%d-%s", verb, key, version, target)
 }
-func payloadDigest(p model.Payload) string {
-	h := sha256.New()
-	parts := []string{p.AggregateKey, fmt.Sprint(p.Version), p.Locale, p.Subject, p.Body}
-	sort.Strings(parts[5:])
-	for _, v := range parts {
-		h.Write([]byte(v))
-		h.Write([]byte{0})
-	}
-	keys := make([]string, 0, len(p.Media))
-	for k := range p.Media {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
-		h.Write([]byte(k))
-		h.Write([]byte{0})
-		h.Write([]byte(p.Media[k]))
-	}
-	return hex.EncodeToString(h.Sum(nil))
-}
+
 func clone(in map[string]string) map[string]string {
 	out := map[string]string{}
 	for k, v := range in {

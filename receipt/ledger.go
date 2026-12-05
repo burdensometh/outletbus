@@ -17,7 +17,7 @@ func (l *Ledger) Commit(snapshot *model.Snapshot, delivery model.Delivery, state
 	if old, ok := snapshot.Receipts[id]; ok {
 		return old, nil
 	}
-	receipt := model.Receipt{ID: id, DeliveryID: delivery.ID, AggregateKey: delivery.AggregateKey, AggregateVersion: delivery.AggregateVersion, TargetID: delivery.Target.ID, Kind: delivery.Target.Kind, State: state, RemoteID: remoteID, PayloadDigest: delivery.Payload.Digest, Attempt: delivery.Attempt, CommittedAt: now.UTC(), RetractsReceipt: retracts}
+	receipt := model.Receipt{ID: id, DeliveryID: delivery.ID, AggregateKey: delivery.AggregateKey, AggregateVersion: delivery.AggregateVersion, TargetID: delivery.Target.ID, Kind: delivery.Target.Kind, State: state, RemoteID: remoteID, PayloadDigest: delivery.Payload.Digest, Attempt: delivery.Attempt, CommittedAt: now.UTC(), RetractsReceipt: retracts, CorrectsReceipt: delivery.CorrectsReceipt}
 	snapshot.Receipts[id] = receipt
 	return receipt, nil
 }

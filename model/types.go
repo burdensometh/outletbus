@@ -106,16 +106,17 @@ type Target struct {
 }
 
 type Aggregate struct {
-	Key              string             `json:"key"`
-	Version          int64              `json:"version"`
-	NoticeIDs        []string           `json:"notice_ids"`
-	LatestRevision   map[string]int64   `json:"latest_revision"`
-	Locales          map[string]Content `json:"locales"`
-	Media            map[string]string  `json:"media,omitempty"`
-	Suppressed       bool               `json:"suppressed"`
-	SuppressionCause string             `json:"suppression_cause,omitempty"`
-	Retracted        bool               `json:"retracted"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	Key                string             `json:"key"`
+	Version            int64              `json:"version"`
+	NoticeIDs          []string           `json:"notice_ids"`
+	LatestRevision     map[string]int64   `json:"latest_revision"`
+	Locales            map[string]Content `json:"locales"`
+	Media              map[string]string  `json:"media,omitempty"`
+	Suppressed         bool               `json:"suppressed"`
+	SuppressionCause   string             `json:"suppression_cause,omitempty"`
+	Retracted          bool               `json:"retracted"`
+	RetractedNoticeIDs []string           `json:"retracted_notice_ids,omitempty"`
+	UpdatedAt          time.Time          `json:"updated_at"`
 }
 
 type Payload struct {
@@ -126,6 +127,29 @@ type Payload struct {
 	Body         string            `json:"body"`
 	Media        map[string]string `json:"media,omitempty"`
 	Digest       string            `json:"digest"`
+}
+
+// ComputeDigest is the stable content fingerprint used for delivery identity
+// and receipt correlation. The hash input order is fixed so recomputation on
+// restart yields the same digest as the original send.
+func (p Payload) ComputeDigest() string {
+	h := sha256.New()
+	parts := []string{p.AggregateKey, fmt.Sprint(p.Version), p.Locale, p.Subject, p.Body}
+	for _, v := range parts {
+		h.Write([]byte(v))
+		h.Write([]byte{0})
+	}
+	keys := make([]string, 0, len(p.Media))
+	for k := range p.Media {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		h.Write([]byte(k))
+		h.Write([]byte{0})
+		h.Write([]byte(p.Media[k]))
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 type Delivery struct {
@@ -140,9 +164,13 @@ type Delivery struct {
 	LeaseToken       string        `json:"lease_token,omitempty"`
 	LeaseUntil       time.Time     `json:"lease_until,omitempty"`
 	Supersedes       string        `json:"supersedes,omitempty"`
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
-	LastError        string        `json:"last_error,omitempty"`
+	// CorrectsReceipt links a correction send to the delivered receipt whose
+	// contaminated version it replaces. It is informational: correction sends
+	// still go through the normal Deliver path (Supersedes stays empty).
+	CorrectsReceipt string    `json:"corrects_receipt,omitempty"`
+	CreatedAt       time.Time `json:"created_at"`
+	UpdatedAt       time.Time `json:"updated_at"`
+	LastError       string    `json:"last_error,omitempty"`
 }
 
 type Receipt struct {
@@ -158,6 +186,7 @@ type Receipt struct {
 	Attempt          int           `json:"attempt"`
 	CommittedAt      time.Time     `json:"committed_at"`
 	RetractsReceipt  string        `json:"retracts_receipt,omitempty"`
+	CorrectsReceipt  string        `json:"corrects_receipt,omitempty"`
 }
 
 type HistoryEvent struct {
