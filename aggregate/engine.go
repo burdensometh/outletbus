@@ -42,6 +42,18 @@ func (e *Engine) Merge(current model.Aggregate, notice model.SourceNotice, now t
 	if current.Key == "" {
 		current = model.Aggregate{Key: notice.AggregateKey, LatestRevision: map[string]int64{}, Locales: map[string]model.Content{}, Media: map[string]string{}}
 	}
+	if current.Locales == nil {
+		current.Locales = map[string]model.Content{}
+	}
+	if current.Media == nil {
+		current.Media = map[string]string{}
+	}
+	if current.LocaleSource == nil {
+		current.LocaleSource = map[string]model.SourceRef{}
+	}
+	if current.MediaSource == nil {
+		current.MediaSource = map[string]model.SourceRef{}
+	}
 	if len(current.NoticeIDs) >= e.policy.MaxNotices && current.LatestRevision[notice.ID] == 0 {
 		return current, fmt.Errorf("aggregate notice limit reached")
 	}
@@ -50,11 +62,18 @@ func (e *Engine) Merge(current model.Aggregate, notice model.SourceNotice, now t
 		sort.Strings(current.NoticeIDs)
 	}
 	current.LatestRevision[notice.ID] = notice.Revision
+	next := model.SourceRef{NoticeID: notice.ID, Revision: notice.Revision}
 	for locale, content := range notice.Locales {
-		current.Locales[locale] = cloneContent(content)
+		if next.NewerThan(current.LocaleSource[locale]) {
+			current.Locales[locale] = cloneContent(content)
+			current.LocaleSource[locale] = next
+		}
 	}
 	for kind, ref := range notice.Media {
-		current.Media[kind] = ref
+		if next.NewerThan(current.MediaSource[kind]) {
+			current.Media[kind] = ref
+			current.MediaSource[kind] = next
+		}
 	}
 	current.Version++
 	current.UpdatedAt = now.UTC()

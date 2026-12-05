@@ -105,17 +105,53 @@ type Target struct {
 	MediaMode string      `json:"media_mode,omitempty"`
 }
 
+// SourceRef identifies the source revision that currently owns a rendered
+// slot (locale or media kind) inside an aggregate. Revisions are per notice
+// id, so the notice id breaks ties deterministically across notices.
+type SourceRef struct {
+	NoticeID string `json:"notice_id"`
+	Revision int64  `json:"revision"`
+}
+
+// NewerThan reports whether r should replace other as the owner of a slot.
+// Equal ordering is kept by the incumbent so merges are idempotent.
+func (r SourceRef) NewerThan(other SourceRef) bool {
+	if other.NoticeID == "" && other.Revision == 0 {
+		return true
+	}
+	if r.Revision != other.Revision {
+		return r.Revision > other.Revision
+	}
+	return r.NoticeID > other.NoticeID
+}
+
 type Aggregate struct {
-	Key              string             `json:"key"`
-	Version          int64              `json:"version"`
-	NoticeIDs        []string           `json:"notice_ids"`
-	LatestRevision   map[string]int64   `json:"latest_revision"`
-	Locales          map[string]Content `json:"locales"`
-	Media            map[string]string  `json:"media,omitempty"`
-	Suppressed       bool               `json:"suppressed"`
-	SuppressionCause string             `json:"suppression_cause,omitempty"`
-	Retracted        bool               `json:"retracted"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	Key              string               `json:"key"`
+	Version          int64                `json:"version"`
+	NoticeIDs        []string             `json:"notice_ids"`
+	LatestRevision   map[string]int64     `json:"latest_revision"`
+	Locales          map[string]Content   `json:"locales"`
+	LocaleSource     map[string]SourceRef `json:"locale_source,omitempty"`
+	Media            map[string]string    `json:"media,omitempty"`
+	MediaSource      map[string]SourceRef `json:"media_source,omitempty"`
+	Suppressed       bool                 `json:"suppressed"`
+	SuppressionCause string               `json:"suppression_cause,omitempty"`
+	Retracted        bool                 `json:"retracted"`
+	UpdatedAt        time.Time            `json:"updated_at"`
+}
+
+// Window is the durable aggregation window for one aggregate key. While it
+// is open, revisions only advance Version; no delivery is created until the
+// window is flushed at or after Deadline. The routing fields capture the
+// latest revision so the flush can resolve targets deterministically.
+type Window struct {
+	AggregateKey   string        `json:"aggregate_key"`
+	OpenedAt       time.Time     `json:"opened_at"`
+	Deadline       time.Time     `json:"deadline"`
+	Version        int64         `json:"version"`
+	Audience       string        `json:"audience"`
+	Priority       int           `json:"priority"`
+	RequestedKinds []ChannelKind `json:"requested_kinds,omitempty"`
 }
 
 type Payload struct {
@@ -176,6 +212,7 @@ type Snapshot struct {
 	Sequence      int64                   `json:"sequence"`
 	Notices       map[string]SourceNotice `json:"notices"`
 	Aggregates    map[string]Aggregate    `json:"aggregates"`
+	Windows       map[string]Window       `json:"windows,omitempty"`
 	Deliveries    map[string]Delivery     `json:"deliveries"`
 	Receipts      map[string]Receipt      `json:"receipts"`
 	Targets       map[string][]Target     `json:"targets"`
@@ -183,5 +220,5 @@ type Snapshot struct {
 }
 
 func NewSnapshot() Snapshot {
-	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}}
+	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Windows: map[string]Window{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}}
 }

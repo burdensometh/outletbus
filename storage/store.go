@@ -133,6 +133,27 @@ func normalize(s *model.Snapshot) {
 	if s.Aggregates == nil {
 		s.Aggregates = map[string]model.Aggregate{}
 	}
+	for key, agg := range s.Aggregates {
+		if agg.Locales == nil {
+			agg.Locales = map[string]model.Content{}
+		}
+		if agg.Media == nil {
+			agg.Media = map[string]string{}
+		}
+		if agg.LatestRevision == nil {
+			agg.LatestRevision = map[string]int64{}
+		}
+		if agg.LocaleSource == nil {
+			agg.LocaleSource = map[string]model.SourceRef{}
+		}
+		if agg.MediaSource == nil {
+			agg.MediaSource = map[string]model.SourceRef{}
+		}
+		s.Aggregates[key] = agg
+	}
+	if s.Windows == nil {
+		s.Windows = map[string]model.Window{}
+	}
 	if s.Deliveries == nil {
 		s.Deliveries = map[string]model.Delivery{}
 	}
