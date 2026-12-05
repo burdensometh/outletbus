@@ -53,3 +53,23 @@ func TestReadsRepresentativeV1Sample(t *testing.T) {
 		t.Fatalf("migration failed: %#v", s.Deliveries["d"])
 	}
 }
+
+func TestLegacyTargetsGetOneBoundVersion(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	raw := `{"schema_version":2,"sequence":0,"notices":{},"aggregates":{},"deliveries":{},"receipts":{},"targets":{"ops":[{"id":"m","kind":"email","address":"m@example.test","locale":"en","enabled":true}]},"history":[]}`
+	if err := os.WriteFile(path, []byte(raw), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	store, err := storage.Open(path, fault.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := store.Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	v, ok := s.TargetVersions["ops"]
+	if !ok || v.Version != 1 || len(v.Targets) != 1 || v.Targets[0].ID != "m" {
+		t.Fatalf("legacy target set not seeded into one version: %#v", v)
+	}
+}

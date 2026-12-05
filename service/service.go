@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 
 	"outletbus/aggregate"
 	"outletbus/channel"
@@ -37,31 +38,57 @@ func New(store *storage.Store, channels *channel.Registry, c clock.Clock) *Servi
 	return &Service{store: store, aggregates: aggregate.New(aggregate.Policy{DefaultLocale: "en", MaxNotices: 100}), router: route.New(), queue: delivery.New(), ledger: receipt.New(), channels: channels, clock: c}
 }
 
+// ConfigureTargets replaces one audience's whole target set in a single atomic
+// update. Replacement is serialised with publish by the store lock, so a
+// publish reads either the complete old set or the complete new set, never a mix.
 func (s *Service) ConfigureTargets(audience string, targets []model.Target) error {
+	if strings.TrimSpace(audience) == "" {
+		return fmt.Errorf("audience is required")
+	}
+	if err := validateTargets(targets); err != nil {
+		return err
+	}
+	now := s.clock.Now()
 	return s.store.Update(func(snapshot *model.Snapshot) error {
-		snapshot.Targets[audience] = append([]model.Target(nil), targets...)
+		next := model.TargetVersion{Audience: audience, Version: snapshot.TargetVersions[audience].Version + 1, Targets: append([]model.Target(nil), targets...), UpdatedAt: now.UTC()}
+		snapshot.TargetVersions[audience] = next
+		snapshot.Targets[audience] = cloneTargets(next.Targets)
+		history.Append(snapshot, model.HistoryEvent{Kind: "targets-configured", At: now, Attributes: map[string]string{"audience": audience, "target_config_version": fmt.Sprint(next.Version), "targets": fmt.Sprint(len(next.Targets))}})
 		return nil
 	})
 }
 
-func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
+func (s *Service) Publish(notice model.SourceNotice) (model.PublishResult, error) {
 	now := s.clock.Now()
-	var result model.Aggregate
+	var result model.PublishResult
 	err := s.store.Update(func(snapshot *model.Snapshot) error {
+		// A retried publish of the same revision replays the first binding: same
+		// target config version, same target decisions, no new deliveries.
+		if record, ok := snapshot.Publishes[publishKey(notice)]; ok {
+			result = publishResult(record)
+			return nil
+		}
 		if old, ok := snapshot.Notices[notice.ID]; ok && old.Revision >= notice.Revision {
 			return fmt.Errorf("stale notice revision")
 		}
+		version, ok := snapshot.TargetVersions[notice.Audience]
+		if !ok {
+			return fmt.Errorf("audience %q has no target configuration", notice.Audience)
+		}
+		targets := version.Targets
 		current := snapshot.Aggregates[notice.AggregateKey]
 		next, err := s.aggregates.Merge(current, notice, now)
 		if err != nil {
 			return err
 		}
-		decisions, err := s.router.Resolve(notice, snapshot.Targets[notice.Audience])
+		decisions, err := s.router.Resolve(notice, targets)
 		if err != nil {
 			return err
 		}
+		next.TargetConfigVersion = version.Version
 		snapshot.Notices[notice.ID] = notice
 		snapshot.Aggregates[next.Key] = next
+		record := model.PublishRecord{NoticeID: notice.ID, Revision: notice.Revision, AggregateKey: next.Key, AggregateVersion: next.Version, Aggregate: next, Audience: notice.Audience, TargetConfigVersion: version.Version}
 		for _, decision := range decisions {
 			id := deliveryID(next.Key, next.Version, decision.Target.ID, "send")
 			content, locale, renderErr := s.aggregates.Render(next, decision.Target.Locale)
@@ -74,13 +101,17 @@ func (s *Service) Publish(notice model.SourceNotice) (model.Aggregate, error) {
 			if decision.Suppressed || next.Suppressed {
 				state = model.DeliverySuppressed
 			}
-			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, Target: decision.Target, Payload: payload, State: state, CreatedAt: now, UpdatedAt: now, LastError: decision.Reason}
+			// The target facts (enabled state, address, locale) are frozen into the
+			// delivery here; retry, retract and restart all read them from here.
+			d := model.Delivery{ID: id, AggregateKey: next.Key, AggregateVersion: next.Version, TargetConfigVersion: version.Version, Target: decision.Target, Payload: payload, State: state, CreatedAt: now, UpdatedAt: now, LastError: decision.Reason}
 			if _, err = s.queue.Enqueue(snapshot, d); err != nil {
 				return err
 			}
+			record.Decisions = append(record.Decisions, model.TargetDecision{TargetID: decision.Target.ID, Kind: decision.Target.Kind, Suppressed: decision.Suppressed, Reason: decision.Reason})
 		}
-		history.Append(snapshot, model.HistoryEvent{Kind: "notice-published", NoticeID: notice.ID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"version": fmt.Sprint(next.Version)}})
-		result = next
+		snapshot.Publishes[publishKey(notice)] = record
+		history.Append(snapshot, model.HistoryEvent{Kind: "notice-published", NoticeID: notice.ID, AggregateKey: next.Key, At: now, Attributes: map[string]string{"version": fmt.Sprint(next.Version), "target_config_version": fmt.Sprint(version.Version)}})
+		result = publishResult(record)
 		return nil
 	})
 	return result, err
@@ -143,7 +174,13 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 		if isRetract {
 			snapshot, _ := s.store.Load()
 			origin := snapshot.Receipts[claim.Supersedes]
-			out, err = driver.Retract(ctx, claim.Target, origin, snapshot.Aggregates[claim.AggregateKey].SuppressionCause, claim.ID)
+			cause := ""
+			if a, ok := snapshot.Aggregates[claim.AggregateKey]; ok {
+				cause = a.SuppressionCause
+			}
+			// The retraction reuses the target frozen on its bound retract delivery,
+			// which itself reused the target facts of the original delivery.
+			out, err = driver.Retract(ctx, claim.Target, origin, cause, claim.ID)
 		} else {
 			out, err = driver.Deliver(ctx, claim.Target, claim.Payload, claim.ID)
 		}
@@ -200,8 +237,33 @@ func (s *Service) Timeline(key string) ([]model.HistoryEvent, error) {
 	return history.ForAggregate(snapshot, key), nil
 }
 
+func publishKey(n model.SourceNotice) string { return fmt.Sprintf("%s@%d", n.ID, n.Revision) }
+
+// validateTargets rejects a replacement before it is committed, so a bad set
+// can never leave the audience half-versioned or unpublishable.
+func validateTargets(targets []model.Target) error {
+	seen := map[string]bool{}
+	for _, target := range targets {
+		if strings.TrimSpace(target.ID) == "" || strings.TrimSpace(target.Address) == "" {
+			return fmt.Errorf("target id and address are required")
+		}
+		if seen[target.ID] {
+			return fmt.Errorf("duplicate target %s", target.ID)
+		}
+		seen[target.ID] = true
+	}
+	return nil
+}
+
+func publishResult(record model.PublishRecord) model.PublishResult {
+	return model.PublishResult{Aggregate: record.Aggregate, TargetConfigVersion: record.TargetConfigVersion, Decisions: append([]model.TargetDecision(nil), record.Decisions...)}
+}
+
 func deliveryID(key string, version int64, target, verb string) string {
 	return fmt.Sprintf("%s-%s-v%d-%s", verb, key, version, target)
+}
+func cloneTargets(in []model.Target) []model.Target {
+	return append([]model.Target(nil), in...)
 }
 func payloadDigest(p model.Payload) string {
 	h := sha256.New()

@@ -65,6 +65,7 @@ func (s *Store) loadLocked() (model.Snapshot, error) {
 		return model.Snapshot{}, fmt.Errorf("unsupported schema version %d", snapshot.SchemaVersion)
 	}
 	normalize(&snapshot)
+	seedTargetVersions(&snapshot)
 	return snapshot, nil
 }
 
@@ -76,6 +77,7 @@ func (s *Store) Save(snapshot model.Snapshot) error {
 
 func (s *Store) saveLocked(snapshot model.Snapshot) error {
 	normalize(&snapshot)
+	seedTargetVersions(&snapshot)
 	snapshot.SchemaVersion = 2
 	data, err := json.MarshalIndent(snapshot, "", "  ")
 	if err != nil {
@@ -142,6 +144,12 @@ func normalize(s *model.Snapshot) {
 	if s.Targets == nil {
 		s.Targets = map[string][]model.Target{}
 	}
+	if s.TargetVersions == nil {
+		s.TargetVersions = map[string]model.TargetVersion{}
+	}
+	if s.Publishes == nil {
+		s.Publishes = map[string]model.PublishRecord{}
+	}
 	if s.History == nil {
 		s.History = []model.HistoryEvent{}
 	}
@@ -154,5 +162,20 @@ func migrateV1(s *model.Snapshot) {
 			delivery.State = model.DeliveryDelivered
 			s.Deliveries[id] = delivery
 		}
+	}
+}
+
+// seedTargetVersions gives any audience that only has legacy Targets a bound
+// version 1, so a pre-versioning snapshot stays publishable and every publish
+// still reads one coherent target set.
+func seedTargetVersions(s *model.Snapshot) {
+	for audience, targets := range s.Targets {
+		if _, ok := s.TargetVersions[audience]; ok {
+			continue
+		}
+		s.TargetVersions[audience] = model.TargetVersion{Audience: audience, Version: 1, Targets: append([]model.Target(nil), targets...)}
+	}
+	for audience, version := range s.TargetVersions {
+		s.Targets[audience] = append([]model.Target(nil), version.Targets...)
 	}
 }

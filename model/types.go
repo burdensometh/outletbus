@@ -105,17 +105,59 @@ type Target struct {
 	MediaMode string      `json:"media_mode,omitempty"`
 }
 
+// TargetVersion is an immutable snapshot of one audience's whole target set.
+// Every publish binds to exactly one of these versions, so enabled flags,
+// addresses and locales used together always come from the same replacement.
+type TargetVersion struct {
+	Audience  string    `json:"audience"`
+	Version   int64     `json:"version"`
+	Targets   []Target  `json:"targets"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// TargetDecision records the routing verdict a publish made for one target.
+type TargetDecision struct {
+	TargetID   string      `json:"target_id"`
+	Kind       ChannelKind `json:"kind"`
+	Suppressed bool        `json:"suppressed"`
+	Reason     string      `json:"reason,omitempty"`
+}
+
+// PublishRecord is the durable, readable binding between a notice revision and
+// the target configuration version that its deliveries were resolved against.
+// It is also the idempotency record for repeated publishes of the same revision.
+type PublishRecord struct {
+	NoticeID            string           `json:"notice_id"`
+	Revision            int64            `json:"revision"`
+	AggregateKey        string           `json:"aggregate_key"`
+	AggregateVersion    int64            `json:"aggregate_version"`
+	Aggregate           Aggregate        `json:"aggregate"`
+	Audience            string           `json:"audience"`
+	TargetConfigVersion int64            `json:"target_config_version"`
+	Decisions           []TargetDecision `json:"decisions"`
+}
+
+// PublishResult is what a publish returns. The aggregate is embedded so
+// callers keep reading key/version directly, while the bound target config
+// version and the resolved target decisions stay visible and replayable.
+type PublishResult struct {
+	Aggregate
+	TargetConfigVersion int64            `json:"target_config_version"`
+	Decisions           []TargetDecision `json:"decisions"`
+}
+
 type Aggregate struct {
-	Key              string             `json:"key"`
-	Version          int64              `json:"version"`
-	NoticeIDs        []string           `json:"notice_ids"`
-	LatestRevision   map[string]int64   `json:"latest_revision"`
-	Locales          map[string]Content `json:"locales"`
-	Media            map[string]string  `json:"media,omitempty"`
-	Suppressed       bool               `json:"suppressed"`
-	SuppressionCause string             `json:"suppression_cause,omitempty"`
-	Retracted        bool               `json:"retracted"`
-	UpdatedAt        time.Time          `json:"updated_at"`
+	Key                 string             `json:"key"`
+	Version             int64              `json:"version"`
+	TargetConfigVersion int64              `json:"target_config_version,omitempty"`
+	NoticeIDs           []string           `json:"notice_ids"`
+	LatestRevision      map[string]int64   `json:"latest_revision"`
+	Locales             map[string]Content `json:"locales"`
+	Media               map[string]string  `json:"media,omitempty"`
+	Suppressed          bool               `json:"suppressed"`
+	SuppressionCause    string             `json:"suppression_cause,omitempty"`
+	Retracted           bool               `json:"retracted"`
+	UpdatedAt           time.Time          `json:"updated_at"`
 }
 
 type Payload struct {
@@ -129,20 +171,21 @@ type Payload struct {
 }
 
 type Delivery struct {
-	ID               string        `json:"id"`
-	AggregateKey     string        `json:"aggregate_key"`
-	AggregateVersion int64         `json:"aggregate_version"`
-	Target           Target        `json:"target"`
-	Payload          Payload       `json:"payload"`
-	State            DeliveryState `json:"state"`
-	Attempt          int           `json:"attempt"`
-	NextAttemptAt    time.Time     `json:"next_attempt_at"`
-	LeaseToken       string        `json:"lease_token,omitempty"`
-	LeaseUntil       time.Time     `json:"lease_until,omitempty"`
-	Supersedes       string        `json:"supersedes,omitempty"`
-	CreatedAt        time.Time     `json:"created_at"`
-	UpdatedAt        time.Time     `json:"updated_at"`
-	LastError        string        `json:"last_error,omitempty"`
+	ID                  string        `json:"id"`
+	AggregateKey        string        `json:"aggregate_key"`
+	AggregateVersion    int64         `json:"aggregate_version"`
+	TargetConfigVersion int64         `json:"target_config_version"`
+	Target              Target        `json:"target"`
+	Payload             Payload       `json:"payload"`
+	State               DeliveryState `json:"state"`
+	Attempt             int           `json:"attempt"`
+	NextAttemptAt       time.Time     `json:"next_attempt_at"`
+	LeaseToken          string        `json:"lease_token,omitempty"`
+	LeaseUntil          time.Time     `json:"lease_until,omitempty"`
+	Supersedes          string        `json:"supersedes,omitempty"`
+	CreatedAt           time.Time     `json:"created_at"`
+	UpdatedAt           time.Time     `json:"updated_at"`
+	LastError           string        `json:"last_error,omitempty"`
 }
 
 type Receipt struct {
@@ -179,9 +222,13 @@ type Snapshot struct {
 	Deliveries    map[string]Delivery     `json:"deliveries"`
 	Receipts      map[string]Receipt      `json:"receipts"`
 	Targets       map[string][]Target     `json:"targets"`
-	History       []HistoryEvent          `json:"history"`
+	// TargetVersions keeps the current (and therefore bound) edition of each
+	// audience's target set; Targets itself mirrors the current version.
+	TargetVersions map[string]TargetVersion `json:"target_versions,omitempty"`
+	Publishes      map[string]PublishRecord `json:"publishes,omitempty"`
+	History        []HistoryEvent           `json:"history"`
 }
 
 func NewSnapshot() Snapshot {
-	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}}
+	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}, TargetVersions: map[string]TargetVersion{}, Publishes: map[string]PublishRecord{}}
 }

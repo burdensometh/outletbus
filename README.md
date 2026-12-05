@@ -23,6 +23,8 @@ go run ./cmd/outletbus -listen 127.0.0.1:8087 -data ./var
 
 接口包括：配置受众目标 `POST /v1/targets/{audience}`、发布 `POST /v1/notices`、撤回 `POST /v1/notices/{id}/retract`、驱动队列 `POST /v1/dispatch`，以及读取 `/v1/state`、`/v1/history/{key}`、`/v1/audit`。示例和测试只使用本地文件或 localhost，不连接真实外部接收者。
 
+每次整组替换受众目标都会生成新的 `target_config_version`。一次发布绑定并回读单一版本：启用、地址和语言都来自该版本快照；重试与撤回复用投递冻结的目标事实；重复发布返回首次的同一批目标裁决。
+
 ## 持久和恢复边界
 
 生产状态文件使用临时文件、文件同步和原子替换提交。故障点 `store.after-write-before-sync`、`store.after-sync-before-rename`、`store.after-rename` 用于作者侧控制交错；它们不暴露在普通 HTTP 入口。`examples/v1-state.json` 是由旧格式合同保存的代表性样本，当前读路径会把 `sent` 映射为 `delivered`。通道投递使用稳定 delivery ID 作为幂等键，本地目标会拒绝同键重复落第二条效果。

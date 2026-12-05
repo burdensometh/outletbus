@@ -35,8 +35,14 @@ func Build(snapshot model.Snapshot, aggregate model.Aggregate, reason string, no
 		}
 	}
 	for targetID, r := range latestReceipt {
+		original, ok := snapshot.Deliveries[r.DeliveryID]
+		if !ok {
+			continue
+		}
 		id := fmt.Sprintf("retract-%s-v%d-%s", aggregate.Key, aggregate.Version, targetID)
-		plan.Retract = append(plan.Retract, model.Delivery{ID: id, AggregateKey: aggregate.Key, AggregateVersion: aggregate.Version, Target: snapshot.Deliveries[r.DeliveryID].Target, State: model.DeliveryRetracting, Supersedes: r.ID, CreatedAt: now, UpdatedAt: now, Payload: model.Payload{AggregateKey: aggregate.Key, Version: aggregate.Version, Digest: r.PayloadDigest}})
+		// The retraction targets the same frozen target facts and config version
+		// that the original delivery was bound to, never the current audience.
+		plan.Retract = append(plan.Retract, model.Delivery{ID: id, AggregateKey: aggregate.Key, AggregateVersion: aggregate.Version, TargetConfigVersion: original.TargetConfigVersion, Target: original.Target, State: model.DeliveryRetracting, Supersedes: r.ID, CreatedAt: now, UpdatedAt: now, Payload: model.Payload{AggregateKey: aggregate.Key, Version: aggregate.Version, Digest: r.PayloadDigest}})
 	}
 	sort.Strings(plan.Cancel)
 	sort.Slice(plan.Retract, func(i, j int) bool { return plan.Retract[i].Target.ID < plan.Retract[j].Target.ID })

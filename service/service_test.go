@@ -2,7 +2,12 @@ package service_test
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -154,6 +159,192 @@ func TestLocaleFallbackAndSuppression(t *testing.T) {
 		}
 		if d.Payload.Locale != "en" {
 			t.Fatalf("fallback locale=%s", d.Payload.Locale)
+		}
+	}
+}
+
+func addrOf(t *testing.T, sink *channel.FileSink, targetID string) []string {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Join(sink.Root, targetID+".jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lines []map[string]any
+	for _, raw := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var rec map[string]any
+		if err := json.Unmarshal([]byte(raw), &rec); err != nil {
+			t.Fatal(err)
+		}
+		lines = append(lines, rec)
+	}
+	seen := []string{}
+	for _, rec := range lines {
+		target, _ := rec["target"].(map[string]any)
+		seen = append(seen, target["address"].(string))
+	}
+	return seen
+}
+
+func TestPublishBindsOneTargetConfigVersion(t *testing.T) {
+	f := setup(t)
+	old := []model.Target{
+		{ID: "mail-a", Kind: model.ChannelEmail, Address: "old-a@example.test", Locale: "zh", Enabled: true},
+		{ID: "hook-a", Kind: model.ChannelWebhook, Address: "old-hook", Locale: "en", Enabled: true},
+	}
+	if err := f.svc.ConfigureTargets("ops", old); err != nil {
+		t.Fatal(err)
+	}
+	res, err := f.svc.Publish(notice())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.TargetConfigVersion != 1 {
+		t.Fatalf("first publish bound config version %d, want 1", res.TargetConfigVersion)
+	}
+	if res.TargetConfigVersion != res.Aggregate.TargetConfigVersion {
+		t.Fatal("publish result and aggregate disagree on bound config version")
+	}
+	if err := f.svc.ConfigureTargets("ops", []model.Target{{ID: "mail-a", Kind: model.ChannelEmail, Address: "new-a@example.test", Locale: "en", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ := f.svc.Snapshot()
+	for _, d := range snap.Deliveries {
+		if d.TargetConfigVersion != 1 {
+			t.Fatalf("delivery %s bound config version %d, want 1", d.ID, d.TargetConfigVersion)
+		}
+		if d.Target.Address == "new-a@example.test" {
+			t.Fatalf("delivery %s used post-publish address", d.ID)
+		}
+	}
+}
+
+func TestRetryAndRetractReuseBoundTargetFacts(t *testing.T) {
+	f := setup(t)
+	old := []model.Target{{ID: "mail-a", Kind: model.ChannelEmail, Address: "old-a@example.test", Locale: "en", Enabled: true}}
+	if err := f.svc.ConfigureTargets("ops", old); err != nil {
+		t.Fatal(err)
+	}
+	f.sink.Fail("mail-a", 1)
+	if _, err := f.svc.Publish(notice()); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 0 {
+		t.Fatalf("expected failed first attempt n=%d err=%v", n, err)
+	}
+	// Replace the whole audience before the retry. Retry must still use the bound facts.
+	if err := f.svc.ConfigureTargets("ops", []model.Target{{ID: "mail-a", Kind: model.ChannelEmail, Address: "new-a@example.test", Locale: "fr", Enabled: true}}); err != nil {
+		t.Fatal(err)
+	}
+	f.manual.Advance(2 * time.Second)
+	if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 1 {
+		t.Fatalf("retry n=%d err=%v", n, err)
+	}
+	addrs := addrOf(t, f.sink, "mail-a")
+	for _, a := range addrs {
+		if a != "old-a@example.test" {
+			t.Fatalf("retry used rewritten target address %q", a)
+		}
+	}
+	// Retraction must also reuse the frozen target, not the replacement.
+	if _, err := f.svc.Retract("n-1", "resolved"); err != nil {
+		t.Fatal(err)
+	}
+	if n, err := f.svc.Dispatch(context.Background(), 8); err != nil || n != 1 {
+		t.Fatalf("retract dispatch n=%d err=%v", n, err)
+	}
+	snap, _ := f.svc.Snapshot()
+	for _, d := range snap.Deliveries {
+		if strings.HasPrefix(d.ID, "retract-") {
+			if d.Target.Address != "old-a@example.test" || d.Target.Locale != "en" {
+				t.Fatalf("retraction used rewritten target %#v", d.Target)
+			}
+		}
+	}
+}
+
+func TestRepeatedPublishReturnsSameDecisionsAndSet(t *testing.T) {
+	f := setup(t)
+	if err := f.svc.ConfigureTargets("ops", targets()); err != nil {
+		t.Fatal(err)
+	}
+	first, err := f.svc.Publish(notice())
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _ := f.svc.Snapshot()
+	second, err := f.svc.Publish(notice())
+	if err != nil {
+		t.Fatalf("duplicate publish errored: %v", err)
+	}
+	if second.TargetConfigVersion != first.TargetConfigVersion || second.Version != first.Version {
+		t.Fatalf("duplicate publish changed binding: %#v vs %#v", first, second)
+	}
+	if len(second.Decisions) != len(first.Decisions) {
+		t.Fatalf("decision count changed: %d vs %d", len(first.Decisions), len(second.Decisions))
+	}
+	for i := range first.Decisions {
+		if first.Decisions[i] != second.Decisions[i] {
+			t.Fatalf("decision %d changed: %#v vs %#v", i, first.Decisions[i], second.Decisions[i])
+		}
+	}
+	after, _ := f.svc.Snapshot()
+	if len(after.Deliveries) != len(before.Deliveries) {
+		t.Fatal("duplicate publish created new deliveries")
+	}
+}
+
+func TestConcurrentPublishAndReplacementUseWholeVersion(t *testing.T) {
+	f := setup(t)
+	alpha := []model.Target{
+		{ID: "a", Kind: model.ChannelEmail, Address: "alpha-a", Locale: "en", Enabled: true},
+		{ID: "b", Kind: model.ChannelInbox, Address: "alpha-b", Locale: "en", Enabled: true},
+	}
+	beta := []model.Target{
+		{ID: "a", Kind: model.ChannelEmail, Address: "beta-a", Locale: "zh", Enabled: true},
+		{ID: "b", Kind: model.ChannelInbox, Address: "beta-b", Locale: "zh", Enabled: true},
+	}
+	if err := f.svc.ConfigureTargets("ops", alpha); err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := 0; i < 20; i++ {
+		wg.Add(2)
+		ts := alpha
+		if i%2 == 0 {
+			ts = beta
+		}
+		go func(i int) {
+			defer wg.Done()
+			_ = f.svc.ConfigureTargets("ops", ts)
+		}(i)
+		go func(i int) {
+			defer wg.Done()
+			n := notice()
+			n.ID = fmt.Sprintf("n-%d", i)
+			n.Revision = int64(i + 1)
+			if _, err := f.svc.Publish(n); err != nil {
+				t.Errorf("publish %d: %v", i, err)
+			}
+		}(i)
+	}
+	wg.Wait()
+	snap, _ := f.svc.Snapshot()
+	byVersion := map[int64][]model.Delivery{}
+	for _, d := range snap.Deliveries {
+		if strings.HasPrefix(d.ID, "send-") {
+			byVersion[d.AggregateVersion] = append(byVersion[d.AggregateVersion], d)
+		}
+	}
+	for version, ds := range byVersion {
+		addrs := map[string]bool{}
+		for _, d := range ds {
+			addrs[d.Target.Address] = true
+		}
+		if len(ds) != 2 {
+			t.Fatalf("aggregate version %d produced %d deliveries", version, len(ds))
+		}
+		if !(addrs["alpha-a"] && addrs["alpha-b"]) && !(addrs["beta-a"] && addrs["beta-b"]) {
+			t.Fatalf("aggregate version %d mixed target sets: %v", version, addrs)
 		}
 	}
 }
