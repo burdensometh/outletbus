@@ -13,9 +13,22 @@ type TargetHistory struct {
 	LatestRetraction *model.Receipt  `json:"latest_retraction,omitempty"`
 }
 
+// GroupByTarget groups every receipt of an aggregate by its target, keeping
+// the delivered and retracted sides separate and exposing the latest fact on
+// each side. When the v3 target index is complete the groups are built from
+// index buckets (touching only this aggregate's receipts); while a v2
+// backfill is in progress or the snapshot has no index it scans the
+// authoritative receipt map, so no receipt from either side or from the
+// backfill window is missed.
 func GroupByTarget(snapshot model.Snapshot, key string) []TargetHistory {
+	return groupReceipts(key, ReceiptsForAggregate(snapshot, key))
+}
+
+// groupReceipts contains the shared grouping semantics for both the index
+// and scan sources.
+func groupReceipts(key string, receipts []model.Receipt) []TargetHistory {
 	group := map[string]*TargetHistory{}
-	for _, r := range snapshot.Receipts {
+	for _, r := range receipts {
 		if r.AggregateKey != key {
 			continue
 		}
@@ -40,8 +53,8 @@ func GroupByTarget(snapshot model.Snapshot, key string) []TargetHistory {
 	}
 	out := make([]TargetHistory, 0, len(group))
 	for _, h := range group {
-		sort.Slice(h.Delivered, func(i, j int) bool { return h.Delivered[i].CommittedAt.Before(h.Delivered[j].CommittedAt) })
-		sort.Slice(h.Retracted, func(i, j int) bool { return h.Retracted[i].CommittedAt.Before(h.Retracted[j].CommittedAt) })
+		sort.SliceStable(h.Delivered, func(i, j int) bool { return h.Delivered[i].CommittedAt.Before(h.Delivered[j].CommittedAt) })
+		sort.SliceStable(h.Retracted, func(i, j int) bool { return h.Retracted[i].CommittedAt.Before(h.Retracted[j].CommittedAt) })
 		out = append(out, *h)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].TargetID < out[j].TargetID })

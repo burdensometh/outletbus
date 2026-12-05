@@ -171,6 +171,141 @@ type HistoryEvent struct {
 	Attributes   map[string]string `json:"attributes,omitempty"`
 }
 
+const (
+	SchemaVersionV1 = 1
+	SchemaVersionV2 = 2
+	SchemaVersionV3 = 3
+)
+
+// ReceiptIndex is the v3 target index. It maps aggregate key -> target id ->
+// the receipt IDs committed for that (aggregate, target) pair. Every receipt
+// side (delivered and retracted) is indexed; receipt details stay in
+// Snapshot.Receipts, which is the authoritative, rebuildable basis. Index
+// entry lists are kept sorted and de-duplicated so replaying a batch never
+// grows an entry.
+type ReceiptIndex struct {
+	Aggregates map[string]map[string]*TargetReceiptIndex `json:"aggregates"`
+}
+
+// TargetReceiptIndex is the per-(aggregate, target) bucket of receipt IDs.
+type TargetReceiptIndex struct {
+	TargetID string   `json:"target_id"`
+	Receipts []string `json:"receipts"`
+}
+
+func NewReceiptIndex() *ReceiptIndex {
+	return &ReceiptIndex{Aggregates: map[string]map[string]*TargetReceiptIndex{}}
+}
+
+// Add merges one receipt into the index. It reports whether the receipt ID
+// was newly inserted; repeated calls with the same receipt are idempotent.
+func (i *ReceiptIndex) Add(r Receipt) bool {
+	if i == nil {
+		return false
+	}
+	byTarget, ok := i.Aggregates[r.AggregateKey]
+	if !ok || byTarget == nil {
+		byTarget = map[string]*TargetReceiptIndex{}
+		i.Aggregates[r.AggregateKey] = byTarget
+	}
+	bucket, ok := byTarget[r.TargetID]
+	if !ok || bucket == nil {
+		bucket = &TargetReceiptIndex{TargetID: r.TargetID}
+		byTarget[r.TargetID] = bucket
+	}
+	for _, id := range bucket.Receipts {
+		if id == r.ID {
+			return false
+		}
+	}
+	bucket.Receipts = append(bucket.Receipts, r.ID)
+	sort.Strings(bucket.Receipts)
+	return true
+}
+
+// Has reports whether the receipt ID is present in the named bucket.
+func (i *ReceiptIndex) Has(aggregateKey, targetID, receiptID string) bool {
+	if i == nil {
+		return false
+	}
+	bucket, ok := i.Aggregates[aggregateKey][targetID]
+	if !ok || bucket == nil {
+		return false
+	}
+	for _, id := range bucket.Receipts {
+		if id == receiptID {
+			return true
+		}
+	}
+	return false
+}
+
+// Len returns the total number of indexed receipt IDs across all buckets.
+func (i *ReceiptIndex) Len() int {
+	if i == nil {
+		return 0
+	}
+	n := 0
+	for _, byTarget := range i.Aggregates {
+		for _, bucket := range byTarget {
+			if bucket != nil {
+				n += len(bucket.Receipts)
+			}
+		}
+	}
+	return n
+}
+
+// ReceiptIDs returns the sorted receipt IDs for one aggregate and optional
+// target. An empty targetID gathers every target bucket of the aggregate.
+func (i *ReceiptIndex) ReceiptIDs(aggregateKey, targetID string) []string {
+	if i == nil {
+		return nil
+	}
+	byTarget, ok := i.Aggregates[aggregateKey]
+	if !ok {
+		return []string{}
+	}
+	out := []string{}
+	if targetID != "" {
+		if bucket, ok := byTarget[targetID]; ok && bucket != nil {
+			out = append(out, bucket.Receipts...)
+		}
+		sort.Strings(out)
+		return out
+	}
+	for _, bucket := range byTarget {
+		if bucket != nil {
+			out = append(out, bucket.Receipts...)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// IndexBackfill is the persistent watermark of the online v2 -> v3 target
+// index backfill. The watermark is committed inside the same atomic snapshot
+// as the index batch it describes, so an interruption resumes at the last
+// durable position. Re-processing a range is safe because index insertion is
+// keyed by receipt ID. Completed is the completion marker: before it is set
+// the legacy receipt basis (Snapshot.Receipts and the preserved pre-v3 file)
+// must remain available and queries keep using the authoritative scan.
+type IndexBackfill struct {
+	StartedAt   time.Time `json:"started_at,omitempty"`
+	UpdatedAt   time.Time `json:"updated_at,omitempty"`
+	CompletedAt time.Time `json:"completed_at,omitempty"`
+	// SourceSchema is the on-disk schema the backfill started from (1 or 2).
+	SourceSchema int `json:"source_schema,omitempty"`
+	// Cursor is the last receipt ID processed in sorted receipt-ID order.
+	Cursor string `json:"cursor"`
+	// Batches counts committed watermark batches.
+	Batches int `json:"batches"`
+	// LastBatch is the number of receipt IDs in the most recent batch.
+	LastBatch int `json:"last_batch,omitempty"`
+	// Completed is the durable completion marker.
+	Completed bool `json:"completed"`
+}
+
 type Snapshot struct {
 	SchemaVersion int                     `json:"schema_version"`
 	Sequence      int64                   `json:"sequence"`
@@ -180,8 +315,15 @@ type Snapshot struct {
 	Receipts      map[string]Receipt      `json:"receipts"`
 	Targets       map[string][]Target     `json:"targets"`
 	History       []HistoryEvent          `json:"history"`
+	// ReceiptIndex is the v3 aggregate/target index. Absent in snapshots
+	// decoded from v2 files until backfill or an index-maintaining write
+	// initializes it; query paths fall back to a full scan while it is
+	// missing or the backfill watermark is unfinished.
+	ReceiptIndex *ReceiptIndex `json:"receipt_index,omitempty"`
+	// IndexBackfill is the persistent online-backfill watermark.
+	IndexBackfill *IndexBackfill `json:"index_backfill,omitempty"`
 }
 
 func NewSnapshot() Snapshot {
-	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}}
+	return Snapshot{SchemaVersion: SchemaVersionV3, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}, History: []HistoryEvent{}}
 }

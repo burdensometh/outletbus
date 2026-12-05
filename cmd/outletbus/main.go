@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"flag"
 	"log"
 	"net/http"
@@ -30,6 +31,20 @@ func main() {
 	channels.Register(model.ChannelInbox, sink)
 	channels.Register(model.ChannelWebhook, channel.Webhook{})
 	svc := service.New(store, channels, clock.Real{})
+
+	// Open v2 (or older) stock is upgraded to the v3 target index online:
+	// watermark batches commit while the HTTP server already serves traffic,
+	// and new deliveries/retractions are indexed by the commit path. A
+	// restart resumes from the durable watermark.
+	go func() {
+		report, err := svc.BackfillIndex(context.Background(), 512)
+		if err != nil {
+			log.Printf("v3 target-index backfill interrupted: %v; resume on next start or POST /v1/backfill", err)
+			return
+		}
+		log.Printf("v3 target index ready: %d receipts indexed across %d batches (completed=%v)", report.Receipts, report.Batches, report.Completed)
+	}()
+
 	server := api.Server{Service: svc}
 	log.Printf("OutletBus listening on http://%s", addr)
 	log.Fatal(http.ListenAndServe(addr, server.Handler()))

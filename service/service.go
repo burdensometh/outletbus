@@ -185,6 +185,43 @@ func (s *Service) fail(claim model.Delivery, cause error) {
 	})
 }
 func (s *Service) Snapshot() (model.Snapshot, error) { return s.store.Load() }
+
+// BackfillIndex runs the online v2 -> v3 target-index backfill to completion
+// in durable batches. New deliveries and retractions committed while it runs
+// are indexed by the ledger commit path; the persistent watermark allows a
+// later call (or a process restart) to resume after interruption without
+// duplicating index entries. A batchSize <= 0 selects the engine default.
+func (s *Service) BackfillIndex(ctx context.Context, batchSize int) (receipt.Report, error) {
+	if batchSize <= 0 {
+		batchSize = receipt.DefaultBatchSize
+	}
+	return s.store.BackfillIndex(ctx, batchSize)
+}
+
+// Backfill is the concise service entry point; an optional first argument
+// overrides the watermark batch size.
+func (s *Service) Backfill(ctx context.Context, batchSize ...int) (receipt.Report, error) {
+	n := 0
+	if len(batchSize) > 0 {
+		n = batchSize[0]
+	}
+	return s.BackfillIndex(ctx, n)
+}
+
+// BackfillIndexBatch runs a single watermark batch, exposing stepwise
+// control for interleaving writes and interruption tests.
+func (s *Service) BackfillIndexBatch(ctx context.Context, batchSize int) (receipt.BatchReport, error) {
+	return s.store.BackfillIndexBatch(ctx, batchSize)
+}
+
+// IndexBackfillStatus returns the persisted backfill watermark. The boolean
+// is false when no backfill marker exists (native v3 state).
+func (s *Service) IndexBackfillStatus() (model.IndexBackfill, bool, error) {
+	return s.store.IndexBackfillStatus()
+}
+
+// IndexStats reports index coverage versus the authoritative receipt count.
+func (s *Service) IndexStats() (storage.IndexStats, error) { return s.store.IndexStats() }
 func (s *Service) Audit() ([]reconcile.Issue, error) {
 	snapshot, err := s.store.Load()
 	if err != nil {

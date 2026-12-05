@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"outletbus/model"
+	"outletbus/receipt"
 )
 
 type Plan struct {
@@ -16,7 +17,11 @@ type Plan struct {
 func Build(snapshot model.Snapshot, aggregate model.Aggregate, reason string, now time.Time) Plan {
 	plan := Plan{}
 	latestReceipt := map[string]model.Receipt{}
-	for _, r := range snapshot.Receipts {
+	// Index-backed when the v3 target index is complete; scans the
+	// authoritative receipt map during an online v2 backfill. Either way the
+	// latest delivered receipt per target is found without a full-table
+	// aggregation scan once v3 is complete.
+	for _, r := range receipt.ReceiptsForAggregate(snapshot, aggregate.Key) {
 		if r.AggregateKey != aggregate.Key || r.State != model.DeliveryDelivered {
 			continue
 		}

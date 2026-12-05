@@ -3,6 +3,7 @@ package api
 import (
 	"context"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strings"
 
@@ -18,6 +19,8 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/notices", s.publish)
 	mux.HandleFunc("POST /v1/notices/{id}/retract", s.retract)
 	mux.HandleFunc("POST /v1/dispatch", s.dispatch)
+	mux.HandleFunc("POST /v1/backfill", s.backfill)
+	mux.HandleFunc("GET /v1/backfill", s.backfillStatus)
 	mux.HandleFunc("GET /v1/state", s.state)
 	mux.HandleFunc("GET /v1/history/{key}", s.history)
 	mux.HandleFunc("GET /v1/audit", s.audit)
@@ -67,6 +70,40 @@ func (s Server) dispatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusOK, map[string]int{"processed": n})
+}
+
+// backfill runs the online v2 -> v3 target-index backfill to completion.
+// The optional JSON body {"batch": N} sets the watermark batch size.
+func (s Server) backfill(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Batch int `json:"batch"`
+	}
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil && err != io.EOF {
+			problem(w, err)
+			return
+		}
+	}
+	report, err := s.Service.BackfillIndex(r.Context(), body.Batch)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	write(w, http.StatusOK, report)
+}
+
+func (s Server) backfillStatus(w http.ResponseWriter, r *http.Request) {
+	status, marker, err := s.Service.IndexBackfillStatus()
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	stats, err := s.Service.IndexStats()
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	write(w, http.StatusOK, map[string]any{"marker_present": marker, "backfill": status, "index": stats})
 }
 func (s Server) state(w http.ResponseWriter, r *http.Request) {
 	v, err := s.Service.Snapshot()
