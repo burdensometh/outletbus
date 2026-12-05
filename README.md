@@ -21,7 +21,7 @@ go test ./...
 go run ./cmd/outletbus -listen 127.0.0.1:8087 -data ./var
 ```
 
-接口包括：配置受众目标 `POST /v1/targets/{audience}`、发布 `POST /v1/notices`、撤回 `POST /v1/notices/{id}/retract`、驱动队列 `POST /v1/dispatch`，以及读取 `/v1/state`、`/v1/history/{key}`、`/v1/audit`。示例和测试只使用本地文件或 localhost，不连接真实外部接收者。
+接口包括：配置受众目标 `POST /v1/targets/{audience}`、发布 `POST /v1/notices`、撤回 `POST /v1/notices/{id}/retract`、带操作标识重开 dead 目标 `POST /v1/deliveries/{id}/retry`、驱动队列 `POST /v1/dispatch`，以及读取 `/v1/state`、`/v1/history/{key}`、`/v1/audit`。示例和测试只使用本地文件或 localhost，不连接真实外部接收者。
 
 ## 持久和恢复边界
 

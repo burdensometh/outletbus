@@ -142,6 +142,9 @@ func normalize(s *model.Snapshot) {
 	if s.Targets == nil {
 		s.Targets = map[string][]model.Target{}
 	}
+	if s.Operations == nil {
+		s.Operations = map[string]model.Operation{}
+	}
 	if s.History == nil {
 		s.History = []model.HistoryEvent{}
 	}

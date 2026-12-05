@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"sort"
+	"strings"
 
 	"outletbus/aggregate"
 	"outletbus/channel"
@@ -173,6 +174,103 @@ func (s *Service) Dispatch(ctx context.Context, limit int) (int, error) {
 		processed++
 	}
 	return processed, nil
+}
+
+type RetryRequest struct {
+	OperationID string `json:"operation_id"`
+	Reason      string `json:"reason,omitempty"`
+	Attempts    int    `json:"attempts,omitempty"`
+}
+
+type RetryResult struct {
+	OperationID    string         `json:"operation_id"`
+	Delivery       model.Delivery `json:"delivery"`
+	Replayed       bool           `json:"replayed"`
+	CompensationID string         `json:"compensation_id,omitempty"`
+}
+
+// RetryDelivery reopens one dead delivery under a caller supplied operation
+// ID. The operation is target-scoped: sibling deliveries of the same aggregate
+// are never touched. Replaying the operation ID with the same content returns
+// the first recorded result; reusing it with different content is rejected.
+// When the source notice was retracted the original content is never resent:
+// the delivery is cancelled and withdrawal compensation is ensured instead.
+func (s *Service) RetryDelivery(deliveryID string, req RetryRequest) (RetryResult, error) {
+	if strings.TrimSpace(req.OperationID) == "" {
+		return RetryResult{}, fmt.Errorf("operation id is required")
+	}
+	now := s.clock.Now()
+	hash := retryHash(deliveryID, req)
+	result := RetryResult{}
+	err := s.store.Update(func(snapshot *model.Snapshot) error {
+		if op, ok := snapshot.Operations[req.OperationID]; ok {
+			if op.Kind != "delivery-retry" || op.RequestHash != hash {
+				return fmt.Errorf("operation identifier conflict")
+			}
+			result = RetryResult{OperationID: op.ID, Delivery: op.Delivery, Replayed: true, CompensationID: op.CompensationID}
+			return nil
+		}
+		d, ok := snapshot.Deliveries[deliveryID]
+		if !ok {
+			return fmt.Errorf("unknown delivery")
+		}
+		if d.State != model.DeliveryDead {
+			return fmt.Errorf("delivery %s is not dead", deliveryID)
+		}
+		attrs := map[string]string{"operation": req.OperationID}
+		if req.Reason != "" {
+			attrs["reason"] = req.Reason
+		}
+		compensationID := ""
+		switch {
+		case d.Supersedes != "":
+			// A dead retraction carries no original content; reopening it is
+			// itself the withdrawal compensation.
+			var err error
+			if d, err = s.queue.Reopen(snapshot, deliveryID, req.Attempts, now); err != nil {
+				return err
+			}
+			attrs["outcome"] = "compensation-reopened"
+			attrs["attempt_ceiling"] = fmt.Sprint(d.AttemptCeiling)
+		case snapshot.Aggregates[d.AggregateKey].Retracted:
+			// The source notice was withdrawn: never resend the original
+			// content. Cancel the dead send and make sure the target's
+			// withdrawal compensation exists.
+			var err error
+			if d, err = s.queue.Cancel(snapshot, deliveryID, now); err != nil {
+				return err
+			}
+			attrs["outcome"] = "cancelled-retracted"
+			if comp, ok := retract.CompensationFor(*snapshot, snapshot.Aggregates[d.AggregateKey], d.Target.ID, now); ok {
+				if _, err = s.queue.Enqueue(snapshot, comp); err != nil {
+					return err
+				}
+				compensationID = comp.ID
+				attrs["compensation"] = comp.ID
+			}
+		default:
+			var err error
+			if d, err = s.queue.Reopen(snapshot, deliveryID, req.Attempts, now); err != nil {
+				return err
+			}
+			attrs["outcome"] = "reopened"
+			attrs["attempt_ceiling"] = fmt.Sprint(d.AttemptCeiling)
+		}
+		history.Append(snapshot, model.HistoryEvent{Kind: "delivery-retried", AggregateKey: d.AggregateKey, DeliveryID: d.ID, At: now, Attributes: attrs})
+		snapshot.Operations[req.OperationID] = model.Operation{ID: req.OperationID, Kind: "delivery-retry", DeliveryID: deliveryID, RequestHash: hash, Delivery: d, CompensationID: compensationID, CreatedAt: now}
+		result = RetryResult{OperationID: req.OperationID, Delivery: d, CompensationID: compensationID}
+		return nil
+	})
+	return result, err
+}
+
+func retryHash(deliveryID string, req RetryRequest) string {
+	h := sha256.New()
+	for _, part := range []string{"delivery-retry", deliveryID, fmt.Sprint(req.Attempts), req.Reason} {
+		h.Write([]byte(part))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))
 }
 
 func (s *Service) fail(claim model.Delivery, cause error) {

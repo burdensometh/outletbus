@@ -17,6 +17,7 @@ func (s Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/targets/{audience}", s.targets)
 	mux.HandleFunc("POST /v1/notices", s.publish)
 	mux.HandleFunc("POST /v1/notices/{id}/retract", s.retract)
+	mux.HandleFunc("POST /v1/deliveries/{id}/retry", s.retryDelivery)
 	mux.HandleFunc("POST /v1/dispatch", s.dispatch)
 	mux.HandleFunc("GET /v1/state", s.state)
 	mux.HandleFunc("GET /v1/history/{key}", s.history)
@@ -59,6 +60,18 @@ func (s Server) retract(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	write(w, http.StatusOK, a)
+}
+func (s Server) retryDelivery(w http.ResponseWriter, r *http.Request) {
+	var req service.RetryRequest
+	if !decode(w, r, &req) {
+		return
+	}
+	res, err := s.Service.RetryDelivery(r.PathValue("id"), req)
+	if err != nil {
+		problem(w, err)
+		return
+	}
+	write(w, http.StatusOK, res)
 }
 func (s Server) dispatch(w http.ResponseWriter, r *http.Request) {
 	n, err := s.Service.Dispatch(context.Background(), 32)
@@ -103,8 +116,11 @@ func decode(w http.ResponseWriter, r *http.Request, v any) bool {
 }
 func problem(w http.ResponseWriter, err error) {
 	code := http.StatusBadRequest
-	if strings.Contains(err.Error(), "unknown") {
+	switch {
+	case strings.Contains(err.Error(), "unknown"):
 		code = http.StatusNotFound
+	case strings.Contains(err.Error(), "conflict"):
+		code = http.StatusConflict
 	}
 	write(w, code, map[string]string{"error": err.Error()})
 }

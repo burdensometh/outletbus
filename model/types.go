@@ -136,6 +136,7 @@ type Delivery struct {
 	Payload          Payload       `json:"payload"`
 	State            DeliveryState `json:"state"`
 	Attempt          int           `json:"attempt"`
+	AttemptCeiling   int           `json:"attempt_ceiling,omitempty"`
 	NextAttemptAt    time.Time     `json:"next_attempt_at"`
 	LeaseToken       string        `json:"lease_token,omitempty"`
 	LeaseUntil       time.Time     `json:"lease_until,omitempty"`
@@ -160,6 +161,19 @@ type Receipt struct {
 	RetractsReceipt  string        `json:"retracts_receipt,omitempty"`
 }
 
+// Operation is a persisted idempotent command record. Replaying the same
+// operation ID with the same request content returns the first recorded
+// result; reusing the ID with different content is rejected.
+type Operation struct {
+	ID             string    `json:"id"`
+	Kind           string    `json:"kind"`
+	DeliveryID     string    `json:"delivery_id"`
+	RequestHash    string    `json:"request_hash"`
+	Delivery       Delivery  `json:"delivery"`
+	CompensationID string    `json:"compensation_id,omitempty"`
+	CreatedAt      time.Time `json:"created_at"`
+}
+
 type HistoryEvent struct {
 	Sequence     int64             `json:"sequence"`
 	Kind         string            `json:"kind"`
@@ -179,9 +193,10 @@ type Snapshot struct {
 	Deliveries    map[string]Delivery     `json:"deliveries"`
 	Receipts      map[string]Receipt      `json:"receipts"`
 	Targets       map[string][]Target     `json:"targets"`
+	Operations    map[string]Operation    `json:"operations,omitempty"`
 	History       []HistoryEvent          `json:"history"`
 }
 
 func NewSnapshot() Snapshot {
-	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}}
+	return Snapshot{SchemaVersion: 2, Notices: map[string]SourceNotice{}, Aggregates: map[string]Aggregate{}, Deliveries: map[string]Delivery{}, Receipts: map[string]Receipt{}, Targets: map[string][]Target{}, Operations: map[string]Operation{}}
 }

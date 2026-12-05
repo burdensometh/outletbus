@@ -92,7 +92,11 @@ func (q *Queue) Fail(snapshot *model.Snapshot, id, token, reason string, now tim
 	d.LeaseToken = ""
 	d.LeaseUntil = time.Time{}
 	d.UpdatedAt = now
-	if d.Attempt >= q.MaxAttempts {
+	ceiling := d.AttemptCeiling
+	if ceiling <= 0 {
+		ceiling = q.MaxAttempts
+	}
+	if d.Attempt >= ceiling {
 		d.State = model.DeliveryDead
 	} else {
 		d.State = model.DeliveryRetry
@@ -102,6 +106,34 @@ func (q *Queue) Fail(snapshot *model.Snapshot, id, token, reason string, now tim
 		}
 		d.NextAttemptAt = now.Add(q.BaseBackoff * time.Duration(1<<shift))
 	}
+	snapshot.Deliveries[id] = d
+	return d, nil
+}
+
+// Reopen returns one dead delivery to the claimable pool with a fresh attempt
+// budget. The payload, target facts, attempt count and last error are kept as
+// failure history; AttemptCeiling records the new attempt limit for this round.
+func (q *Queue) Reopen(snapshot *model.Snapshot, id string, budget int, now time.Time) (model.Delivery, error) {
+	d, ok := snapshot.Deliveries[id]
+	if !ok {
+		return d, fmt.Errorf("unknown delivery")
+	}
+	if d.State != model.DeliveryDead {
+		return d, fmt.Errorf("delivery %s is not dead", id)
+	}
+	if budget <= 0 {
+		budget = q.MaxAttempts
+	}
+	if d.Supersedes != "" {
+		d.State = model.DeliveryRetracting
+	} else {
+		d.State = model.DeliveryQueued
+	}
+	d.AttemptCeiling = d.Attempt + budget
+	d.NextAttemptAt = time.Time{}
+	d.LeaseToken = ""
+	d.LeaseUntil = time.Time{}
+	d.UpdatedAt = now
 	snapshot.Deliveries[id] = d
 	return d, nil
 }
