@@ -94,14 +94,19 @@ func (s *Service) Retract(noticeID, reason string) (model.Aggregate, error) {
 		if !ok {
 			return fmt.Errorf("unknown notice")
 		}
+		// 重复撤回不推进聚合版本，复用原计划与回执；引擎对已撤回聚合原样返回。
 		next, err := s.aggregates.Retract(snapshot.Aggregates[notice.AggregateKey], noticeID, reason, now)
 		if err != nil {
 			return err
 		}
 		notice.State = model.NoticeRetracted
-		notice.RetractReason = reason
+		if reason != "" {
+			notice.RetractReason = reason
+		}
 		snapshot.Notices[noticeID] = notice
 		snapshot.Aggregates[next.Key] = next
+		// 每次调用都从持久事实重建计划：已成功撤回的目标被排除，
+		// 停在 retry/dead 的撤回 delivery 带着原 attempt 与退避重新入队。
 		plan := retract.Build(*snapshot, next, reason, now)
 		for _, id := range plan.Cancel {
 			_, _ = s.queue.Cancel(snapshot, id, now)
